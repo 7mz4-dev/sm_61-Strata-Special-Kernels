@@ -144,3 +144,22 @@ re-read the whole prompt on every follow-up (0 reused, ~6.5 s read);
 2048/8 follow-ups reused 98.9% (2754 of 2784 tokens, 30 read in
 ~0.47 s), follow-up wall 7.5 s -> 1.6 s. Shipped as
 `sm61/run/qwen4-35b-sm61-multiagent.json`.
+
+## Swift IQ4_XS setup (Dec 12, 2026)
+
+ukisai Swift-Qwen4-35B-A3B IQ4_XS (imatrix quants of an
+efficient-thinking fine-tune; card claims 54.2% fewer median thinking
+tokens on Terminal-Bench 2.1 with scores at or above base, self-reported).
+Same shard layout as the UD builds: shard 1 splits to the trunk, shard 2
+is the standard shared PLE file (sha256 419b9385..., byte-identical).
+Setup with the same tools: split shard 1, pack trunk with
+`--compat-bf16`, MTP pack from shard 1's embedded blk.40 with
+`--experts iq4_nl`. Dual configs shipped: `qwen4-35b-sm61-swift.json`
+(stock) and `qwen4-35b-sm61-swift-uncensored.json` (plus cvec steering,
+verified in log: project mode, layers 1-39).
+
+Local tests: math reasoning short and correct, code reasoning ~39
+tokens, creative prompt still spends 578-830 thinking tokens counting
+words. 91K gate (uncensored, 2000 tokens): prefill 757 tok/s, decode
+84.1 tok/s, draft acceptance 82.4%. Same class as the Omko setup
+(91.0 tok/s paired best, same-config range 81.6-89.4).

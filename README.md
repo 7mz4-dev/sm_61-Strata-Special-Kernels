@@ -255,6 +255,8 @@ it does not clone, apply the patch, or download model files.
 | `sm61/run/qwen4-35b-sm61.json` | Working serving config (stock) |
 | `sm61/run/qwen4-35b-sm61-uncensored.json` | Same config plus steering flags |
 | `sm61/run/qwen4-35b-sm61-multiagent.json` | Uncensored config tuned for several agent chats (bigger conversation cache) |
+| `sm61/run/qwen4-35b-sm61-swift.json` | Swift IQ4_XS model (ukisai efficient-thinking), stock mode |
+| `sm61/run/qwen4-35b-sm61-swift-uncensored.json` | Swift IQ4_XS plus steering flags |
 | `sm61/run/draft_vocab_32768.bin` | Smaller draft vocabulary (32768 ids) used by both configs |
 | `sm61/run/strata-sm61.service` | Example systemd unit (locks the PLE table in RAM) |
 | `sm61/setup-1080ti.sh` | Build and serve checklist |
