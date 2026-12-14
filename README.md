@@ -195,7 +195,9 @@ steps in step 2 *for the build* — from a clone of this repo, `nix build .#stra
 fetches the pinned Strata commit, applies the patches (port + IQ-types + usage-percent),
 and builds with gcc14/CUDA 12.9 from the Nix store; `./result/bin/strata` is the engine,
 with the driver/library paths wired into its wrapper. A NixOS system can also consume it
-as `packages.<system>.strata-sm61` (see `flake.nix` at the repo root). You still need a
+as `packages.<system>.strata-sm61` (see `flake.nix` at the repo root). `flake.lock` is
+committed to pin the tested nixpkgs/toolchain — regenerate it with `nix flake lock` and
+bump it with `nix flake update`, committing the result. You still need a
 `strata-qwen4` checkout for the step-4 pack tools and server.
 
 **4. Get a model and serve it:**
