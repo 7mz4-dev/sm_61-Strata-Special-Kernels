@@ -115,6 +115,31 @@ profile, about +10%). Lesson: at the WSL2 default 15GB memory cap the
 same setup decoded at only 7.7-10.1 tok/s with heavy page faults;
 raising the cap to 24GB gave 4-5x. Vision input worked under WSL2.
 
+### Community result: 2x P102-100 dual card, 256K context (not measured here)
+
+Reported in [issue #11](https://github.com/7mz4-dev/sm_61-Strata-Special-Kernels/issues/11)
+by phillipzink: two P102-100 10GB cards on PCIe 2.0 x4, i5-7600, 15GB RAM,
+NixOS, CUDA 12.9, `layer_split: auto` (layers 0-21 / 22-39), IQ3_XXS
+GSQ-RCO quant, k8v4 KV at 262144 context.
+
+| Test (2x P102-100) | Result |
+|---|---|
+| Short decode, 220 tok | 78.0 tok/s median (MTP ~52% accepted) |
+| Long decode at ~124K / ~253K | 68.7 / 57.1-64.3 tok/s |
+| Cold prefill 256K | 640-656 tok/s (32K chunks, k8v4 KV) |
+| Repeat 256K prompt | 247,296 of 256,800 reused; 32.7s total |
+| Multi-needle at 25/50/75% of 257K | All three found |
+| Boot to ready | 66s warm, 2.5-3 min cold |
+
+With 15GB RAM the 11.28 GiB expert arena falls back to mmap, which costs
+prefill but not decode. On two cards, IQ2_S (2.5 bpw) was the same speed
+as IQ3_XXS (3.01 bpw); the ceiling there is PCIe + compute, not storage.
+Their IQ3_XXS/GSQ-RCO pack needed kernels for IQ1_M/IQ2 types that the
+release engine does not ship; they added them locally and opened the path
+for those quants on Pascal. Notes: `--prefill-pipe` requires `--prefill`,
+`--pipeline-windows 2` with MTP dropped decode 89 -> 35 tok/s (avoid),
+and the config `port` field is ignored, `--port` on the command line wins.
+
 ## Get started
 
 You need: Linux, a driver new enough for CUDA 12.8 (570.26 or newer; tested on 580.178.04),

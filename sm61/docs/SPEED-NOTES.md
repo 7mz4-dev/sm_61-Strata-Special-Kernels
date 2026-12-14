@@ -69,6 +69,17 @@ Sampling for all gates: temp 1.0, top_p 0.95, top_k 20, min_p 0.0
   86.7 tokens/s (n=3). Issue #6: 1080 Ti under WSL2, short decode
   36-58 tokens/s; WSL memory cap 15GB -> 7.7-10.1 tok/s, 24GB -> 4-5x
   faster; usage-learned expert profile +~10%.
+- Dec 13 community report (issue #11, not measured here): 2x P102-100
+  10GB (PCIe 2.0 x4), 15GB RAM, NixOS, CUDA 12.9, IQ3_XXS GSQ-RCO
+  256K k8v4. Short decode 78.0 tok/s median; 124K/253K decode 68.7 /
+  57.1-64.3; cold prefill 256K 640-656 tok/s (32K chunks); repeat 256K
+  prompt reuses 247296 tokens in 32.7s; 3-needle at 257K passed.
+  `--prefill-pipe` needs `--prefill` (8K prefill 374 -> 429); with MTP,
+  `--pipeline-windows 2` cut decode 89 -> 35 (drafts 71% -> 16%);
+  STRATA_PREFILL_HELP neutral-to-negative (matches RDNA3). IQ2_S tier
+  (after adding local IQ1_S/IQ2 kernels) was a speed wash: PCIe/compute
+  bound, not storage. Their IQ2_XS/IQ1_M pack needed local kernels in
+  iq_kernels.cu (types 16/17/22/29, IQ1_S 19).
 
 ## Community result: RAM settings on a 64GB GTX 1080 Ti machine (Dec 11, 2026)
 
