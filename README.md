@@ -188,6 +188,12 @@ cmake -S engine -B build-q4lite-sm61 -G Ninja \
 cmake --build build-q4lite-sm61 --target strata -j
 ```
 
+**NixOS (reproducible build):** from a clone of this repo, `nix build .#strata-sm61`
+builds the engine from the pinned Strata commit with both patches applied and
+wires the CUDA runtime libraries into the binary wrapper — no manual toolchain
+steps. A NixOS system can consume it as `packages.<system>.strata-sm61`
+(see `flake.nix` at the repo root).
+
 **4. Get a model and serve it:**
 
 You need these exact files (the tested set): the Omko IQ4_XS trunk GGUF (19G,
