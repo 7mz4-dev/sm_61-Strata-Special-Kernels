@@ -173,7 +173,9 @@ git apply ../sm_61-Strata-Special-Kernels/sm61/patches/strata-sm61-port.patch
 git apply ../sm_61-Strata-Special-Kernels/sm61/patches/strata-iqtypes-sm61.patch   # GSQ-RCO IQ types (below)
 ```
 
-**3. Build for sm_61:**
+**3. Build for sm_61 (pick ONE):**
+
+**Option A — manual CMake:**
 
 Make sure CMake finds CUDA 12.8, e.g. `export PATH=/usr/local/cuda-12.8/bin:$PATH`
 (or pass `-DCMAKE_CUDA_COMPILER=/usr/local/cuda-12.8/bin/nvcc`).
@@ -188,11 +190,13 @@ cmake -S engine -B build-q4lite-sm61 -G Ninja \
 cmake --build build-q4lite-sm61 --target strata -j
 ```
 
-**NixOS (reproducible build):** from a clone of this repo, `nix build .#strata-sm61`
-builds the engine from the pinned Strata commit with both patches applied and
-wires the CUDA runtime libraries into the binary wrapper — no manual toolchain
-steps. A NixOS system can consume it as `packages.<system>.strata-sm61`
-(see `flake.nix` at the repo root).
+**Option B — NixOS reproducible build:** skip the `strata-qwen4` clone/checkout/patch
+steps in step 2 *for the build* — from a clone of this repo, `nix build .#strata-sm61`
+fetches the pinned Strata commit, applies the patches (port + IQ-types + usage-percent),
+and builds with gcc14/CUDA 12.9 from the Nix store; `./result/bin/strata` is the engine,
+with the driver/library paths wired into its wrapper. A NixOS system can also consume it
+as `packages.<system>.strata-sm61` (see `flake.nix` at the repo root). You still need a
+`strata-qwen4` checkout for the step-4 pack tools and server.
 
 **4. Get a model and serve it:**
 
