@@ -170,6 +170,7 @@ git clone https://github.com/7mz4-dev/sm_61-Strata-Special-Kernels.git
 cd strata-qwen4
 git checkout 781d7d5   # base this port was built on
 git apply ../sm_61-Strata-Special-Kernels/sm61/patches/strata-sm61-port.patch
+git apply ../sm_61-Strata-Special-Kernels/sm61/patches/strata-iqtypes-sm61.patch   # GSQ-RCO IQ types (below)
 ```
 
 **3. Build for sm_61:**
@@ -275,6 +276,7 @@ it does not clone, apply the patch, or download model files.
 | Path | What it is |
 |---|---|
 | `sm61/patches/strata-sm61-port.patch` | The whole code change vs Strata base (80 files) |
+| `sm61/patches/strata-iqtypes-sm61.patch` | GPU kernels for the GSQ-RCO IQ types the port patch lacks: IQ1_S (19) gate/up dot + dequant, IQ2_XXS/IQ2_XS/IQ2_S/IQ1_M (16/17/22/29) down — apply after the port patch for ISTA-DASLab packs |
 | `sm61/COMMITS-sm61.txt` | Commit history of the port |
 | `sm61/CHANGED-FILES-sm61.txt` | File-level change list |
 | `sm61/run/qwen4-35b-sm61.json` | Working serving config (stock) |
