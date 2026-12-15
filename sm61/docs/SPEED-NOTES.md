@@ -80,6 +80,15 @@ Sampling for all gates: temp 1.0, top_p 0.95, top_k 20, min_p 0.0
   (after adding local IQ1_S/IQ2 kernels) was a speed wash: PCIe/compute
   bound, not storage. Their IQ2_XS/IQ1_M pack needed local kernels in
   iq_kernels.cu (types 16/17/22/29, IQ1_S 19).
+  Follow-up: power limit 125/150/200W -> 128K cold prefill 687/876/1054
+  tok/s, decode flat (memory bandwidth bound), temps <65C.
+- Dec 15 community report (issue #15, not measured here): 1080 Ti +
+  1070 under WSL2, split 14. Second card needs STRATA_ARENA_PIN_GIB=3
+  (5 fails). Parking silently parked 0 of ~2,800 requests at 512/2;
+  8192/8 + --resident-budget-gib 6 + STRATA_SPLIT_LEND_RESERVE=0 gave
+  8.2 GiB free RAM and 160s -> 0.7-4.4s follow-ups at 88K, cold 35K
+  read ~230 tok/s. --resident-experts, parallel 2 at 262K, and
+  KV_MAIN_OFF+EMBED_VRAM on split all failed to start/cache.
 
 ## Community result: RAM settings on a 64GB GTX 1080 Ti machine (Dec 11, 2026)
 

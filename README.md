@@ -140,6 +140,36 @@ for those quants on Pascal. Notes: `--prefill-pipe` requires `--prefill`,
 `--pipeline-windows 2` with MTP dropped decode 89 -> 35 tok/s (avoid),
 and the config `port` field is ignored, `--port` on the command line wins.
 
+Follow-up from the same reporter: GPU power limits change prefill, not decode.
+Both cards at 125W / 150W / 200W gave 128K cold prefill 687 / 876 / 1054 tok/s,
+with decode flat and temps under 65C. Prefill is compute bound; decode is
+memory bandwidth bound.
+
+### Community result: GTX 1080 Ti + GTX 1070 under WSL2, two cards and parking (not measured here)
+
+Reported in [issue #15](https://github.com/7mz4-dev/sm_61-Strata-Special-Kernels/issues/15)
+by nschimme, follow-up to issue #6: GTX 1080 Ti 11GB + GTX 1070 8GB,
+i5-4690K, 32GB host / 24GB WSL2 cap, Windows 11, CUDA 12.8, Omko IQ4_XS,
+`"layer_split": "14"` (layers 0-13 on the 1070).
+
+| Test | Result |
+|---|---|
+| 1080 Ti alone / both cards | decode 37.7 / 41.9 tok/s |
+| Both cards, `STRATA_ARENA_PIN_GIB=3` | decode 44.7 tok/s; expert cache ~6,800 of 10,240 slots |
+| Conversation parking (reference 512/2) | 0 parked, 250 skips in 3 days (195 budget, 53 RAM floor) |
+| Parking config (8192/8, `--resident-budget-gib 6`, `--prefill auto:12288`, `STRATA_SPLIT_LEND_RESERVE=0`) | follow-up prompt time 160-168s -> 0.7-4.4s at 88K; RAM available after load 0.4 -> 8.2 GiB |
+
+On WSL2 the second card would not start until the arena pin was capped
+(`STRATA_ARENA_PIN_GIB=1` or `3`; `5` failed). Parking fails silently when
+RAM is tight; check with `grep -c 'conversation cache: parked' <log>`.
+Cost of the parking config: with this budget most borrowed prompt slots
+have no RAM copy, so a cold 35K read can drop to ~230 tok/s. Not working
+on that box: `--resident-experts` (prompt path OOM), `parallel 2` +
+`--batch-mtp` at 262144 (pinned KV OOM), and the #5 KV/embed flags on a
+split (cache 6,823 -> 5,122 slots). SSD spill is single-stage only, so a
+layer split cannot spill parked chats to disk. `--spec 8` still beat 4
+and 2 on decode.
+
 ## Get started
 
 You need: Linux, a driver new enough for CUDA 12.8 (570.26 or newer; tested on 580.178.04),
