@@ -7039,12 +7039,59 @@ index b8aa2fb01..aecdb99ef 100644
      float* tap_dev_ = nullptr;                    ///< [max_t][n_taps][n_embd]
      float* tap_scratch_ = nullptr;                ///< one row's streams, [hc][n_embd]
 diff --git a/engine/include/strata/kernels/dflash2.hpp b/engine/include/strata/kernels/dflash2.hpp
-index 930278ee6..e7dccac99 100644
+index 930278ee6..0ff30177f 100644
 --- a/engine/include/strata/kernels/dflash2.hpp
 +++ b/engine/include/strata/kernels/dflash2.hpp
-@@ -44,7 +44,8 @@ void df2_copy_rows(const float* in, float* out, const int32_t* pos, int slot_mod
+@@ -12,8 +12,8 @@
+ namespace strata::kernels {
+ 
+ constexpr int kDf2Rows = 8;            ///< block rows (the anchor + 7 masks) and the most context rows one update takes
+-constexpr int kDf2Kv = 8;              ///< K/V heads
+-constexpr int kDf2Gqa = 4;             ///< query heads per K/V head
++constexpr int kDf2Kv = 8;              ///< legacy Flash-Next K/V heads (SYCL port still uses it); use Df2Geometry::n_kv
++constexpr int kDf2Gqa = 4;             ///< legacy Flash-Next query heads per K/V head (SYCL port); use Df2Geometry::gqa
+ constexpr int kDf2Hd = 128;            ///< head dim
+ constexpr int kDf2Chunk = 128;         ///< keys per attention block
+ constexpr int kDf2MaxChunks = 17;      ///< ceil((2047 context keys + 8 block keys) / kDf2Chunk)
+@@ -21,6 +21,32 @@ constexpr int kDf2PartChunks = 33;     ///< SYCL: the attention partials hold up
+ constexpr int kDf2TopK = 16;
+ constexpr int kDf2TopBlocks = 64;      ///< partial top-k blocks per row (a block holds at most 4096 logits)
+ 
++static_assert(kDf2Hd == 128 && kDf2Rows == 8 && kDf2Chunk == 128, "dflash2 attention kernels assume 128-dim heads, 8 rows and 128-key chunks");
++static_assert(kDf2MaxChunks == (2047 + kDf2Rows + kDf2Chunk - 1) / kDf2Chunk, "dflash2 attention partials must cover 2047 context keys + one block");
++
++/// Validated per-model attention geometry: Q heads, K/V heads, query heads per K/V head.
++/// Flash-Next: 32 / 8 / 4.  Qwen4: 16 / 2 / 8.  Fixed kernel geometry (head dim, rows, chunk, partial width) is compile-time checked above.
++struct Df2Geometry {
++    static constexpr int kQPerGroup = 4;                             ///< query heads sharing a key tile / partial group
++    static constexpr int kPartWidth = kDf2Hd + 2;                    ///< partial row: m, l, then kDf2Hd accumulators
++    static constexpr int kQueriesPerGroup = kDf2Rows * kQPerGroup;   ///< 32 partial rows per query group
++    int n_heads = 32;
++    int n_kv = 8;
++    int gqa = 4;
++
++    constexpr Df2Geometry() = default;
++    constexpr Df2Geometry(int heads, int kv_heads, int heads_per_kv) : n_heads(heads), n_kv(kv_heads), gqa(heads_per_kv) {}
++    static constexpr Df2Geometry make(int heads, int kv_heads, int heads_per_kv) { return Df2Geometry(heads, kv_heads, heads_per_kv); }
++    static constexpr Df2Geometry flash_next() { return {32, 8, 4}; }
++    static constexpr Df2Geometry qwen4() { return {16, 2, 8}; }
++
++    constexpr int n_qgroups() const { return n_heads / kQPerGroup; }
++    constexpr bool valid() const {
++        return n_heads > 0 && n_kv > 0 && gqa >= kQPerGroup && n_heads % kQPerGroup == 0 && gqa % kQPerGroup == 0 &&
++               n_heads == n_kv * gqa;
++    }
++};
++
+ /// out[b][c] = sum_{o < 2, b - o >= 0} (base[o][c] + dyn[b * dyn_stride + o * groups + c / group]) * x[(b - o) * H + c]  (+ resid[b][c] when
+ /// resid != null; out may equal resid).  x is [rows][H]; base is [2][H]; `dyn` points at this convolution's [2][groups] slice of row 0.
+ void df2_conv(const float* x, const float* dyn, int dyn_stride, const float* base, const float* resid, float* out, int rows, int H,
+@@ -42,9 +68,10 @@ void df2_copy_rows(const float* in, float* out, const int32_t* pos, int slot_mod
+ /// Attention of the block's 8 query rows (q: [8][32][128], already normed and rotated) over the context ring (kring, vring:
+ /// head-major [8][ring_slots][128]) and the block's own keys (kblk, vblk: [8][8][128]).  Row i at position s + i sees context position j when
  /// s + i - j < window (j in [max(0, s - window + 1), s - 1], slot j % ring_slots) and every block key.  `s` is read from *anchor_pos
- /// on the device.  Partials in `part` ([kDf2MaxChunks][8][32][130] floats) are combined and the 8 output rows (4096 wide) written planar-quantized to xq / xd.
+-/// on the device.  Partials in `part` ([kDf2MaxChunks][8][32][130] floats) are combined and the 8 output rows (4096 wide) written planar-quantized to xq / xd.
++/// on the device.  Partials in `part` ([kDf2MaxChunks][n_heads / 4][32][130] floats) are combined and the 8 output rows (n_heads * 128 wide) written planar-quantized to xq / xd.
  void df2_attention(const float* q, const float* kring, const float* vring, const float* kblk, const float* vblk, const int32_t* anchor_pos,
 -                   int ring_slots, int window, float* part, void* xq, float* xd, void* stream, const int64_t* tag = nullptr, const int32_t* epoch = nullptr);
 +                   int ring_slots, int window, float* part, void* xq, float* xd, void* stream, const int64_t* tag = nullptr, const int32_t* epoch = nullptr,
@@ -7910,10 +7957,10 @@ index f2a5a0ae2..e842702ab 100644
          kq256_rows(f.d_type, blob + f.down_off, f.d_row, (int) f.n_ff, hq, nt, out, r0, r1);
          return;
 diff --git a/engine/src/kernels/cuda/dflash2.cu b/engine/src/kernels/cuda/dflash2.cu
-index 2b6014a1f..2b4827433 100644
+index 2b6014a1f..f14ca04d9 100644
 --- a/engine/src/kernels/cuda/dflash2.cu
 +++ b/engine/src/kernels/cuda/dflash2.cu
-@@ -182,28 +182,31 @@ __global__ void copy_rows_kernel(const float* __restrict__ in, float* __restrict
+@@ -182,37 +182,40 @@ __global__ void copy_rows_kernel(const float* __restrict__ in, float* __restrict
      out[slot_mod > 0 ? ((size_t) (c / HD) * slot_mod + slot) * HD + c % HD : (size_t) slot * cols + c] = in[i];
  }
  
@@ -7927,7 +7974,7 @@ index 2b6014a1f..2b4827433 100644
                                                         const float* __restrict__ kblk, const float* __restrict__ vblk,
                                                         const int32_t* __restrict__ anchor_pos, int ring_slots, int window, float* __restrict__ part, int variant,
 -                                                       const int64_t* __restrict__ tag, const int32_t* __restrict__ epoch_ptr) {
-+                                                       const int64_t* __restrict__ tag, const int32_t* __restrict__ epoch_ptr, int n_kv, int gqa, int n_heads) {
++                                                       const int64_t* __restrict__ tag, const int32_t* __restrict__ epoch_ptr, Df2Geometry geo) {
      __shared__ __align__(16) float Qs[32 * AS];
      __shared__ __align__(16) float Ks[32 * AS];   // the K tile, then the V tile
      __shared__ __align__(16) float Ps[32 * PS];
@@ -7936,8 +7983,8 @@ index 2b6014a1f..2b4827433 100644
      __shared__ unsigned char kvalid[32];   // key t of the tile holds the context row it should (ring tags, serve: a ring left by another conversation)
 -    const int kvh = blockIdx.x, chunk = blockIdx.y, tid = threadIdx.x;
 +    const int gidx = blockIdx.x, chunk = blockIdx.y, tid = threadIdx.x;
-+    const int nq = n_heads >> 2;              // query groups: 8 for Flash-Next (32 heads), 4 for Qwen4 (16 heads)
-+    const int kvh = (gidx << 2) / gqa;        // the K/V head this group reads
++    const int nq = (geo.n_heads / Df2Geometry::kQPerGroup);            // query groups: 8 for Flash-Next (32 heads), 4 for Qwen4 (16 heads)
++    const int kvh = (gidx * Df2Geometry::kQPerGroup) / geo.gqa;   // the K/V head this group reads
      const int s = *anchor_pos;
      const int lo = s - (window - 1) > 0 ? s - (window - 1) : 0;
      const int nctx = s - lo;
@@ -7945,16 +7992,18 @@ index 2b6014a1f..2b4827433 100644
      const int k_begin = chunk * kDf2Chunk;
      const int64_t ep = tag != nullptr ? ((int64_t) *epoch_ptr << 32) : 0;
 -    float* const pbase = part + (((size_t) chunk * kDf2Kv + kvh) * 32) * 130;
-+    float* const pbase = part + (((size_t) chunk * nq + gidx) * 32) * 130;
++    float* const pbase = part + (((size_t) chunk * nq + gidx) * Df2Geometry::kQueriesPerGroup) * Df2Geometry::kPartWidth;
      if (k_begin >= nkeys) {
-         for (int i = tid; i < 32 * 130; i += 128) pbase[i] = (i % 130 == 0) ? -INFINITY : 0.0f;
+-        for (int i = tid; i < 32 * 130; i += 128) pbase[i] = (i % 130 == 0) ? -INFINITY : 0.0f;
++        for (int i = tid; i < Df2Geometry::kQueriesPerGroup * Df2Geometry::kPartWidth; i += 128) pbase[i] = (i % Df2Geometry::kPartWidth == 0) ? -INFINITY : 0.0f;
          return;
-@@ -212,7 +215,7 @@ __global__ void __launch_bounds__(128) attn_part_kernel(const float* __restrict_
+     }
+     const float scale = rsqrtf((float) HD);
      for (int i = tid; i < 32 * HD / 4; i += 128) {   // Q: 32 queries x 128, float4
          const int a = i / (HD / 4), d4 = i % (HD / 4);
          const int row = a >> 2, g = a & 3;
 -        float4 v = *reinterpret_cast<const float4*>(q + ((size_t) row * 32 + kvh * kDf2Gqa + g) * HD + d4 * 4);
-+        float4 v = *reinterpret_cast<const float4*>(q + ((size_t) row * n_heads + gidx * 4 + g) * HD + d4 * 4);
++        float4 v = *reinterpret_cast<const float4*>(q + ((size_t) row * geo.n_heads + gidx * Df2Geometry::kQPerGroup + g) * HD + d4 * 4);
          v.x *= scale; v.y *= scale; v.z *= scale; v.w *= scale;
          *reinterpret_cast<float4*>(&Qs[a * AS + d4 * 4]) = v;
      }
@@ -7963,16 +8012,29 @@ index 2b6014a1f..2b4827433 100644
              float4 v = make_float4(0.f, 0.f, 0.f, 0.f);
              if (k < nctx) v = *reinterpret_cast<const float4*>(ring + ((size_t) kvh * ring_slots + (lo + k) % ring_slots) * HD + d4 * 4);
 -            else if (k < nkeys) v = *reinterpret_cast<const float4*>(blk + ((size_t) (k - nctx) * kDf2Kv + kvh) * HD + d4 * 4);
-+            else if (k < nkeys) v = *reinterpret_cast<const float4*>(blk + ((size_t) (k - nctx) * n_kv + kvh) * HD + d4 * 4);
++            else if (k < nkeys) v = *reinterpret_cast<const float4*>(blk + ((size_t) (k - nctx) * geo.n_kv + kvh) * HD + d4 * 4);
              reg[u] = v;
          }
      };
+@@ -331,10 +334,10 @@ __global__ void __launch_bounds__(128) attn_part_kernel(const float* __restrict_
+         }
+     }
+     __syncthreads();
+-    if (tid < 32) { pbase[tid * 130] = m_s[tid]; pbase[tid * 130 + 1] = l_s[tid]; }
++    if (tid < 32) { pbase[tid * Df2Geometry::kPartWidth] = m_s[tid]; pbase[tid * Df2Geometry::kPartWidth + 1] = l_s[tid]; }
+ #pragma unroll
+     for (int i = 0; i < 4; ++i) {
+-        float* o = pbase + (size_t) (qg_pv * 4 + i) * 130 + 2 + dg_pv * 8;
++        float* o = pbase + (size_t) (qg_pv * Df2Geometry::kQPerGroup + i) * Df2Geometry::kPartWidth + 2 + dg_pv * 8;
+         *reinterpret_cast<float2*>(o) = make_float2(O[i][0], O[i][1]);
+         *reinterpret_cast<float2*>(o + 2) = make_float2(O[i][2], O[i][3]);
+         *reinterpret_cast<float2*>(o + 4) = make_float2(O[i][4], O[i][5]);
 @@ -373,7 +376,7 @@ __global__ void __launch_bounds__(128) attn_part_wmma_gfx11_kernel(
      const float* __restrict__ q, const float* __restrict__ kring, const float* __restrict__ vring,
      const float* __restrict__ kblk, const float* __restrict__ vblk,
      const int32_t* __restrict__ anchor_pos, int ring_slots, int window, float* __restrict__ part,
 -    const int64_t* __restrict__ tag, const int32_t* __restrict__ epoch_ptr) {
-+    const int64_t* __restrict__ tag, const int32_t* __restrict__ epoch_ptr, int n_kv, int gqa, int n_heads) {
++    const int64_t* __restrict__ tag, const int32_t* __restrict__ epoch_ptr, Df2Geometry geo) {
  #if STRATA_DF2_WMMA_GFX11
      __shared__ __align__(16) _Float16 Qs[32 * AS_H];
      __shared__ __align__(16) union {
@@ -7982,26 +8044,28 @@ index 2b6014a1f..2b4827433 100644
  
 -    const int kvh = blockIdx.x, chunk = blockIdx.y, tid = threadIdx.x;
 +    const int gidx = blockIdx.x, chunk = blockIdx.y, tid = threadIdx.x;
-+    const int nq = n_heads >> 2;              // query groups: 8 for Flash-Next (32 heads), 4 for Qwen4 (16 heads)
-+    const int kvh = (gidx << 2) / gqa;        // the K/V head this group reads
++    const int nq = (geo.n_heads / Df2Geometry::kQPerGroup);            // query groups: 8 for Flash-Next (32 heads), 4 for Qwen4 (16 heads)
++    const int kvh = (gidx * Df2Geometry::kQPerGroup) / geo.gqa;   // the K/V head this group reads
      const int wave = tid >> 5, lane = tid & 31, l16 = lane & 15, hi = lane >> 4;
      const int s = *anchor_pos;
      const int lo = s - (window - 1) > 0 ? s - (window - 1) : 0;
-@@ -393,7 +398,7 @@ __global__ void __launch_bounds__(128) attn_part_wmma_gfx11_kernel(
+@@ -393,16 +398,16 @@ __global__ void __launch_bounds__(128) attn_part_wmma_gfx11_kernel(
      const int nkeys = nctx + kDf2Rows;
      const int k_begin = chunk * kDf2Chunk;
      const int64_t ep = tag != nullptr ? ((int64_t) *epoch_ptr << 32) : 0;
 -    float* const pbase = part + (((size_t) chunk * kDf2Kv + kvh) * 32) * 130;
-+    float* const pbase = part + (((size_t) chunk * nq + gidx) * 32) * 130;
++    float* const pbase = part + (((size_t) chunk * nq + gidx) * Df2Geometry::kQueriesPerGroup) * Df2Geometry::kPartWidth;
      if (k_begin >= nkeys) {
-         for (int i = tid; i < 32 * 130; i += 128) pbase[i] = (i % 130 == 0) ? -INFINITY : 0.0f;
+-        for (int i = tid; i < 32 * 130; i += 128) pbase[i] = (i % 130 == 0) ? -INFINITY : 0.0f;
++        for (int i = tid; i < Df2Geometry::kQueriesPerGroup * Df2Geometry::kPartWidth; i += 128) pbase[i] = (i % Df2Geometry::kPartWidth == 0) ? -INFINITY : 0.0f;
          return;
-@@ -402,7 +407,7 @@ __global__ void __launch_bounds__(128) attn_part_wmma_gfx11_kernel(
+     }
+     const float scale = rsqrtf((float) HD);
      for (int i = tid; i < 32 * HD / 4; i += 128) {
          const int a = i / (HD / 4), d4 = i % (HD / 4);
          const int row = a >> 2, g = a & 3;
 -        const float4 v = *reinterpret_cast<const float4*>(q + ((size_t) row * 32 + kvh * kDf2Gqa + g) * HD + d4 * 4);
-+        const float4 v = *reinterpret_cast<const float4*>(q + ((size_t) row * n_heads + gidx * 4 + g) * HD + d4 * 4);
++        const float4 v = *reinterpret_cast<const float4*>(q + ((size_t) row * geo.n_heads + gidx * Df2Geometry::kQPerGroup + g) * HD + d4 * 4);
          _Float16 h4[4] = {(_Float16) (v.x * scale), (_Float16) (v.y * scale), (_Float16) (v.z * scale), (_Float16) (v.w * scale)};
          *reinterpret_cast<uint2*>(&Qs[a * AS_H + d4 * 4]) = *reinterpret_cast<const uint2*>(h4);
      }
@@ -8010,16 +8074,33 @@ index 2b6014a1f..2b4827433 100644
              float4 v = make_float4(0.f, 0.f, 0.f, 0.f);
              if (k < nctx) v = *reinterpret_cast<const float4*>(ring + ((size_t) kvh * ring_slots + (lo + k) % ring_slots) * HD + d4 * 4);
 -            else if (k < nkeys) v = *reinterpret_cast<const float4*>(blk + ((size_t) (k - nctx) * kDf2Kv + kvh) * HD + d4 * 4);
-+            else if (k < nkeys) v = *reinterpret_cast<const float4*>(blk + ((size_t) (k - nctx) * n_kv + kvh) * HD + d4 * 4);
++            else if (k < nkeys) v = *reinterpret_cast<const float4*>(blk + ((size_t) (k - nctx) * geo.n_kv + kvh) * HD + d4 * 4);
              reg[u] = v;
          }
      };
+@@ -522,14 +527,14 @@ __global__ void __launch_bounds__(128) attn_part_wmma_gfx11_kernel(
+         }
+     }
+     __syncthreads();
+-    if (tid < 32) { pbase[tid * 130] = m_s[tid]; pbase[tid * 130 + 1] = l_s[tid]; }
++    if (tid < 32) { pbase[tid * Df2Geometry::kPartWidth] = m_s[tid]; pbase[tid * Df2Geometry::kPartWidth + 1] = l_s[tid]; }
+ #pragma unroll
+     for (int dt = 0; dt < 4; ++dt) {
+         const int col = d_base + dt * 16 + l16;
+ #pragma unroll
+         for (int i = 0; i < 8; ++i) {
+             const int qi = q_tile + 2 * i + hi;
+-            pbase[(size_t) qi * 130 + 2 + col] = O[dt][i];
++            pbase[(size_t) qi * Df2Geometry::kPartWidth + 2 + col] = O[dt][i];
+         }
+     }
+ #else
 @@ -587,7 +592,7 @@ __global__ void __launch_bounds__(128) attn_part_tc_kernel(
      const float* __restrict__ q, const float* __restrict__ kring, const float* __restrict__ vring,
      const float* __restrict__ kblk, const float* __restrict__ vblk,
      const int32_t* __restrict__ anchor_pos, int ring_slots, int window, float* __restrict__ part, int variant,
 -    const int64_t* __restrict__ tag, const int32_t* __restrict__ epoch_ptr) {
-+    const int64_t* __restrict__ tag, const int32_t* __restrict__ epoch_ptr, int n_kv, int gqa, int n_heads) {
++    const int64_t* __restrict__ tag, const int32_t* __restrict__ epoch_ptr, Df2Geometry geo) {
  #if STRATA_DF2_TC_SM80
      __shared__ __align__(16) uint16_t Qs[32 * AS16];        // 8,704 B
      __shared__ __align__(16) union {
@@ -8029,26 +8110,29 @@ index 2b6014a1f..2b4827433 100644
  
 -    const int kvh = blockIdx.x, chunk = blockIdx.y, tid = threadIdx.x;
 +    const int gidx = blockIdx.x, chunk = blockIdx.y, tid = threadIdx.x;
-+    const int nq = n_heads >> 2;              // query groups: 8 for Flash-Next (32 heads), 4 for Qwen4 (16 heads)
-+    const int kvh = (gidx << 2) / gqa;        // the K/V head this group reads
++    const int nq = (geo.n_heads / Df2Geometry::kQPerGroup);            // query groups: 8 for Flash-Next (32 heads), 4 for Qwen4 (16 heads)
++    const int kvh = (gidx * Df2Geometry::kQPerGroup) / geo.gqa;   // the K/V head this group reads
      const int warp = tid >> 5, lane = tid & 31;
      const int wq = warp >> 1;      // 0..1: 16 queries each
      const int wk = warp & 1;       // 0..1: 16 keys (S) or 64 dims (PV)
-@@ -612,7 +619,7 @@ __global__ void __launch_bounds__(128) attn_part_tc_kernel(
+@@ -612,9 +619,9 @@ __global__ void __launch_bounds__(128) attn_part_tc_kernel(
      const int nkeys = nctx + kDf2Rows;
      const int k_begin = chunk * kDf2Chunk;
      const int64_t ep = tag != nullptr ? ((int64_t) *epoch_ptr << 32) : 0;
 -    float* const pbase = part + (((size_t) chunk * kDf2Kv + kvh) * 32) * 130;
-+    float* const pbase = part + (((size_t) chunk * nq + gidx) * 32) * 130;
++    float* const pbase = part + (((size_t) chunk * nq + gidx) * Df2Geometry::kQueriesPerGroup) * Df2Geometry::kPartWidth;
      if (k_begin >= nkeys) {
-         for (int i = tid; i < 32 * 130; i += 128) pbase[i] = (i % 130 == 0) ? -INFINITY : 0.0f;
+-        for (int i = tid; i < 32 * 130; i += 128) pbase[i] = (i % 130 == 0) ? -INFINITY : 0.0f;
++        for (int i = tid; i < Df2Geometry::kQueriesPerGroup * Df2Geometry::kPartWidth; i += 128) pbase[i] = (i % Df2Geometry::kPartWidth == 0) ? -INFINITY : 0.0f;
          return;
+     }
+ 
 @@ -629,7 +636,7 @@ __global__ void __launch_bounds__(128) attn_part_tc_kernel(
      for (int i = tid; i < 32 * (HD / 4); i += 128) {
          const int a = i / (HD / 4), d4 = i % (HD / 4);
          const int row = a >> 2, gq = a & 3;
 -        const float4 v = *reinterpret_cast<const float4*>(q + ((size_t) row * 32 + kvh * kDf2Gqa + gq) * HD + d4 * 4);
-+        const float4 v = *reinterpret_cast<const float4*>(q + ((size_t) row * n_heads + gidx * 4 + gq) * HD + d4 * 4);
++        const float4 v = *reinterpret_cast<const float4*>(q + ((size_t) row * geo.n_heads + gidx * Df2Geometry::kQPerGroup + gq) * HD + d4 * 4);
          const uint32_t p0 = f2bf16x2(v.x * scale, v.y * scale);
          const uint32_t p1 = f2bf16x2(v.z * scale, v.w * scale);
          *reinterpret_cast<uint2*>(&Qs[a * AS16 + d4 * 4]) = make_uint2(p0, p1);
@@ -8057,28 +8141,47 @@ index 2b6014a1f..2b4827433 100644
              float4 v = make_float4(0.f, 0.f, 0.f, 0.f);
              if (k < nctx) v = *reinterpret_cast<const float4*>(ring + ((size_t) kvh * ring_slots + (lo + k) % ring_slots) * HD + d4 * 4);
 -            else if (k < nkeys) v = *reinterpret_cast<const float4*>(blk + ((size_t) (k - nctx) * kDf2Kv + kvh) * HD + d4 * 4);
-+            else if (k < nkeys) v = *reinterpret_cast<const float4*>(blk + ((size_t) (k - nctx) * n_kv + kvh) * HD + d4 * 4);
++            else if (k < nkeys) v = *reinterpret_cast<const float4*>(blk + ((size_t) (k - nctx) * geo.n_kv + kvh) * HD + d4 * 4);
              reg[u] = v;
          }
      };
-@@ -805,22 +812,23 @@ __global__ void __launch_bounds__(128) attn_part_tc_kernel(
+@@ -789,14 +796,14 @@ __global__ void __launch_bounds__(128) attn_part_tc_kernel(
+     }
+ 
+     __syncthreads();
+-    if (tid < 32) { pbase[tid * 130] = m_s[tid]; pbase[tid * 130 + 1] = l_s[tid]; }
++    if (tid < 32) { pbase[tid * Df2Geometry::kPartWidth] = m_s[tid]; pbase[tid * Df2Geometry::kPartWidth + 1] = l_s[tid]; }
+     const int q0 = wq * 16;
+     const int d_base = wk * 64;
+ #pragma unroll
+     for (int nd = 0; nd < 8; ++nd) {
+         const int d_off = 2 + d_base + nd * 8 + 2 * tig;
+-        *reinterpret_cast<float2*>(pbase + (size_t) (q0 + g) * 130 + d_off) = make_float2(O[nd][0], O[nd][1]);
+-        *reinterpret_cast<float2*>(pbase + (size_t) (q0 + g + 8) * 130 + d_off) = make_float2(O[nd][2], O[nd][3]);
++        *reinterpret_cast<float2*>(pbase + (size_t) (q0 + g) * Df2Geometry::kPartWidth + d_off) = make_float2(O[nd][0], O[nd][1]);
++        *reinterpret_cast<float2*>(pbase + (size_t) (q0 + g + 8) * Df2Geometry::kPartWidth + d_off) = make_float2(O[nd][2], O[nd][3]);
+     }
+ #else
+     (void) q; (void) kring; (void) vring; (void) kblk; (void) vblk; (void) anchor_pos;
+@@ -805,22 +812,24 @@ __global__ void __launch_bounds__(128) attn_part_tc_kernel(
  }
  __device__ __forceinline__ void quant_block(float v, int blk, int col, int K, int8_t* __restrict__ xq, float* __restrict__ xd);
  
 -__global__ void attn_merge_kernel(const float* __restrict__ part, int8_t* __restrict__ xq, float* __restrict__ xd) {
 -    const int a = blockIdx.x;                      // kvh * 32 + qi
 -    const int kvh = a >> 5, qi = a & 31, d = threadIdx.x;
-+__global__ void attn_merge_kernel(const float* __restrict__ part, int8_t* __restrict__ xq, float* __restrict__ xd, int gqa, int n_heads) {
++__global__ void attn_merge_kernel(const float* __restrict__ part, int8_t* __restrict__ xq, float* __restrict__ xd, Df2Geometry geo) {
 +    const int a = blockIdx.x;                      // gidx * 32 + qi
 +    const int gidx = a >> 5, qi = a & 31, d = threadIdx.x;
-+    const int nq = n_heads >> 2;
++    const int nq = (geo.n_heads / Df2Geometry::kQPerGroup);
++    constexpr int QPG = Df2Geometry::kQueriesPerGroup, PW = Df2Geometry::kPartWidth;
      float M = -INFINITY;
 -    for (int c = 0; c < kDf2MaxChunks; ++c) M = fmaxf(M, part[(((size_t) c * kDf2Kv + kvh) * 32 + qi) * 130]);
-+    for (int c = 0; c < kDf2MaxChunks; ++c) M = fmaxf(M, part[(((size_t) c * nq + gidx) * 32 + qi) * 130]);
++    for (int c = 0; c < kDf2MaxChunks; ++c) M = fmaxf(M, part[(((size_t) c * nq + gidx) * QPG + qi) * PW]);
      float L = 0.0f, o = 0.0f;
      for (int c = 0; c < kDf2MaxChunks; ++c) {
 -        const float* p = part + (((size_t) c * kDf2Kv + kvh) * 32 + qi) * 130;
-+        const float* p = part + (((size_t) c * nq + gidx) * 32 + qi) * 130;
++        const float* p = part + (((size_t) c * nq + gidx) * QPG + qi) * PW;
          const float mc = p[0];
          const float w = (mc == -INFINITY) ? 0.0f : __expf(mc - M);
          L += p[1] * w;
@@ -8088,41 +8191,43 @@ index 2b6014a1f..2b4827433 100644
 -    // the output row `row`, head kvh * 4 + g, dims d: quant block (kvh * 4 + g) * 4 + d / 32 of the 4096-wide row
 -    quant_block(L > 0.0f ? o / L : 0.0f, (kvh * kDf2Gqa + g) * (HD / 32) + (d >> 5), row, 32 * HD, xq, xd);
 +    // the output row `row`, head gidx * 4 + g, dims d: quant block (gidx * 4 + g) * 4 + d / 32 of the n_heads * 128-wide row
-+    quant_block(L > 0.0f ? o / L : 0.0f, (gidx * 4 + g) * (HD / 32) + (d >> 5), row, n_heads * HD, xq, xd);
++    quant_block(L > 0.0f ? o / L : 0.0f, (gidx * Df2Geometry::kQPerGroup + g) * (HD / 32) + (d >> 5), row, geo.n_heads * HD, xq, xd);
  }
  
  // ---- Q8 GEMM for up to 8 activation columns (the drafter's matrices)
-@@ -1694,10 +1702,12 @@ void df2_copy_rows(const float* in, float* out, const int32_t* pos, int slot_mod
+@@ -1694,10 +1703,14 @@ void df2_copy_rows(const float* in, float* out, const int32_t* pos, int slot_mod
  }
  
  void df2_attention(const float* q, const float* kring, const float* vring, const float* kblk, const float* vblk, const int32_t* anchor_pos,
 -                   int ring_slots, int window, float* part, void* xq, float* xd, void* stream, const int64_t* tag, const int32_t* epoch) {
 +                   int ring_slots, int window, float* part, void* xq, float* xd, void* stream, const int64_t* tag, const int32_t* epoch,
 +                   int n_kv, int gqa, int n_heads) {
-+    const int nq = n_heads >> 2;   // query groups (Flash-Next 8, Qwen4 4): grid, part stride and merge count follow it
++    const Df2Geometry geo = Df2Geometry::make(n_heads, n_kv, gqa);
++    if (!geo.valid()) throw std::invalid_argument("df2_attention: invalid head geometry");
++    const int nq = (geo.n_heads / Df2Geometry::kQPerGroup);   // query groups (Flash-Next 8, Qwen4 4): grid, part stride and merge count follow it
  #if defined(__HIP_PLATFORM_AMD__)
      if (g_attn_variant == 0 && df2_attn_wmma_enabled()) {
 -        attn_part_wmma_gfx11_kernel<<<dim3(kDf2Kv, kDf2MaxChunks), 128, 0, (cudaStream_t) stream>>>(q, kring, vring, kblk, vblk, anchor_pos, ring_slots, window, part, tag, epoch);
-+        attn_part_wmma_gfx11_kernel<<<dim3(nq, kDf2MaxChunks), 128, 0, (cudaStream_t) stream>>>(q, kring, vring, kblk, vblk, anchor_pos, ring_slots, window, part, tag, epoch, n_kv, gqa, n_heads);
++        attn_part_wmma_gfx11_kernel<<<dim3(nq, kDf2MaxChunks), 128, 0, (cudaStream_t) stream>>>(q, kring, vring, kblk, vblk, anchor_pos, ring_slots, window, part, tag, epoch, geo);
          check("attn_part_wmma_gfx11");
      } else
  #elif !defined(__HIPCC__)
-@@ -1712,15 +1722,15 @@ void df2_attention(const float* q, const float* kring, const float* vring, const
+@@ -1712,15 +1725,15 @@ void df2_attention(const float* q, const float* kring, const float* vring, const
          return major >= 8;
      }();
      if (tc_ok) {
 -        attn_part_tc_kernel<<<dim3(kDf2Kv, kDf2MaxChunks), 128, 0, (cudaStream_t) stream>>>(q, kring, vring, kblk, vblk, anchor_pos, ring_slots, window, part, g_attn_variant, tag, epoch);
-+        attn_part_tc_kernel<<<dim3(nq, kDf2MaxChunks), 128, 0, (cudaStream_t) stream>>>(q, kring, vring, kblk, vblk, anchor_pos, ring_slots, window, part, g_attn_variant, tag, epoch, n_kv, gqa, n_heads);
++        attn_part_tc_kernel<<<dim3(nq, kDf2MaxChunks), 128, 0, (cudaStream_t) stream>>>(q, kring, vring, kblk, vblk, anchor_pos, ring_slots, window, part, g_attn_variant, tag, epoch, geo);
          check("attn_part_tc");
      } else
  #endif
      {
 -        attn_part_kernel<<<dim3(kDf2Kv, kDf2MaxChunks), 128, 0, (cudaStream_t) stream>>>(q, kring, vring, kblk, vblk, anchor_pos, ring_slots, window, part, g_attn_variant, tag, epoch);
-+        attn_part_kernel<<<dim3(nq, kDf2MaxChunks), 128, 0, (cudaStream_t) stream>>>(q, kring, vring, kblk, vblk, anchor_pos, ring_slots, window, part, g_attn_variant, tag, epoch, n_kv, gqa, n_heads);
++        attn_part_kernel<<<dim3(nq, kDf2MaxChunks), 128, 0, (cudaStream_t) stream>>>(q, kring, vring, kblk, vblk, anchor_pos, ring_slots, window, part, g_attn_variant, tag, epoch, geo);
          check("attn_part");
      }
 -    attn_merge_kernel<<<kDf2Kv * 32, HD, 0, (cudaStream_t) stream>>>(part, static_cast<int8_t*>(xq), xd);
-+    attn_merge_kernel<<<nq * 32, HD, 0, (cudaStream_t) stream>>>(part, static_cast<int8_t*>(xq), xd, gqa, n_heads);
++    attn_merge_kernel<<<nq * Df2Geometry::kQueriesPerGroup, HD, 0, (cudaStream_t) stream>>>(part, static_cast<int8_t*>(xq), xd, geo);
      check("attn_merge");
  }
  
@@ -8553,7 +8658,7 @@ index dcc147373..ed2837edc 100644
      // =2 uses TC down (336 CTAs, uint2 coalesced) + TC up (320 CTAs, uint4 coalesced)).
      const int tc_mode = hc_q8_tc_mode();
 diff --git a/engine/src/kernels/cuda/iq_kernels.cu b/engine/src/kernels/cuda/iq_kernels.cu
-index c479cc737..ff1c3fd2f 100644
+index c479cc737..6ac70909a 100644
 --- a/engine/src/kernels/cuda/iq_kernels.cu
 +++ b/engine/src/kernels/cuda/iq_kernels.cu
 @@ -42,6 +42,9 @@
@@ -8566,7 +8671,144 @@ index c479cc737..ff1c3fd2f 100644
  namespace {
  
  void check(const char* what) {
-@@ -6862,17 +6865,22 @@ const char* i8_device_gcn() {
+@@ -921,6 +924,43 @@ STRATA_TQP_FMT(148)
+ STRATA_TQP_FMT(149)
+ #undef STRATA_TQP_FMT
+ 
++// One table for the types dq_dispatch, is_iq and iq_row_bytes accept: type, dequantizer, row bytes, is_iq flag.
++// (Type 30 BF16 is dequantized but is not an IQ type; type 14 Q6_K is an expert/prompt type only in Q6K_EXPERTS builds.)
++#ifdef STRATA_Q6K_EXPERTS
++#define STRATA_Q6K_IQ 1
++#else
++#define STRATA_Q6K_IQ 0
++#endif
++#define STRATA_DQ_ROW(BLK, QK) ((size_t) (n / (QK)) * sizeof(BLK))
++#define STRATA_DQ_TYPES(X) \
++    X(2, dq_q4_0, STRATA_DQ_ROW(block_q4_0, 32), 1) \
++    X(3, dq_q4_1, STRATA_DQ_ROW(block_q4_1, 32), 1) \
++    X(6, dq_q5_0, STRATA_DQ_ROW(block_q5_0, 32), 1) \
++    X(7, dq_q5_1, STRATA_DQ_ROW(block_q5_1, 32), 1) \
++    X(8, dq_q8_0, STRATA_DQ_ROW(block_q8_0, 32), 1) \
++    X(10, dq_q2_k, STRATA_DQ_ROW(block_q2_K, 256), 1) \
++    X(11, dq_q3_k, STRATA_DQ_ROW(block_q3_K, 256), 1) \
++    X(12, dq_q4_k, STRATA_DQ_ROW(block_q4_K, 256), 1) \
++    X(13, dq_q5_k, STRATA_DQ_ROW(block_q5_K, 256), 1) \
++    X(14, dq_q6_k, STRATA_DQ_ROW(block_q6_K, 256), STRATA_Q6K_IQ) \
++    X(16, dq_iq2_xxs, STRATA_DQ_ROW(block_iq2_xxs, 256), 1) \
++    X(17, dq_iq2_xs, STRATA_DQ_ROW(block_iq2_xs, 256), 1) \
++    X(18, dq_iq3_xxs, STRATA_DQ_ROW(block_iq3_xxs, 256), 1) \
++    X(20, dq_iq4_nl, STRATA_DQ_ROW(block_iq4_nl, 32), 1) \
++    X(21, dq_iq3_s, STRATA_DQ_ROW(block_iq3_s, 256), 1) \
++    X(22, dq_iq2_s, STRATA_DQ_ROW(block_iq2_s, 256), 1) \
++    X(23, dq_iq4_xs, STRATA_DQ_ROW(block_iq4_xs, 256), 1) \
++    X(29, dq_iq1_m, STRATA_DQ_ROW(block_iq1_m, 256), 1) \
++    X(30, dq_bf16, ((size_t) n * 2), 0) \
++    X(40, dq_nvfp4, STRATA_DQ_ROW(block_nvfp4, 64), 1) \
++    X(42, dq_q2_0, STRATA_DQ_ROW(block_q2_0, 64), 1) \
++    X(144, dq_tq<144>, STRATA_DQ_ROW(block_tq2_t, 128), 1) \
++    X(145, dq_tq<145>, STRATA_DQ_ROW(block_tqk6, 128), 1) \
++    X(146, dq_tq<146>, STRATA_DQ_ROW(block_tqk7, 128), 1) \
++    X(147, dq_tqp<147>, STRATA_DQ_ROW(block_tqp5, 128), 1) \
++    X(148, dq_tqp<148>, STRATA_DQ_ROW(block_tqp6, 128), 1) \
++    X(149, dq_tqp<149>, STRATA_DQ_ROW(block_tqp7, 128), 1)
++
+ // The formats of each role, one list each so a type cannot be in one switch and missing from another.  Every
+ // entry is a kernel template for each CUDA architecture of the build, hence two lists rather than one.
+ #ifdef STRATA_Q6K_EXPERTS   // opt-in build (-DSTRATA_Q6K_EXPERTS=ON): one more instance per kernel, loaded at start
+@@ -3578,33 +3618,9 @@ __device__ void dq_tqp(const void* vx, int64_t ibs, dst_t* yy, int tid) {
+ template<typename dst_t>
+ __device__ __forceinline__ void dq_dispatch(int ty, const void* vx, int64_t ibs, dst_t* y, int tid) {
+     switch (ty) {
+-        case 16: dq_iq2_xxs(vx, ibs, y, tid); break;
+-        case 17: dq_iq2_xs(vx, ibs, y, tid); break;
+-        case 18: dq_iq3_xxs(vx, ibs, y, tid); break;
+-        case 20: dq_iq4_nl(vx, ibs, y, tid); break;
+-        case 21: dq_iq3_s(vx, ibs, y, tid); break;
+-        case 22: dq_iq2_s(vx, ibs, y, tid); break;
+-        case 29: dq_iq1_m(vx, ibs, y, tid); break;
+-        case 23: dq_iq4_xs(vx, ibs, y, tid); break;
+-        case 10: dq_q2_k(vx, ibs, y, tid); break;
+-        case 11: dq_q3_k(vx, ibs, y, tid); break;
+-        case 42: dq_q2_0(vx, ibs, y, tid); break;
+-        case 12: dq_q4_k(vx, ibs, y, tid); break;
+-        case 13: dq_q5_k(vx, ibs, y, tid); break;
+-        case 14: dq_q6_k(vx, ibs, y, tid); break;   // the Q6K_EXPERTS kernels, and the token embedding (Gyro-S)
+-        case 7: dq_q5_1(vx, ibs, y, tid); break;
+-        case 6: dq_q5_0(vx, ibs, y, tid); break;
+-        case 2: dq_q4_0(vx, ibs, y, tid); break;
+-        case 3: dq_q4_1(vx, ibs, y, tid); break;
+-        case 40: dq_nvfp4(vx, ibs, y, tid); break;
+-        case 8: dq_q8_0(vx, ibs, y, tid); break;
+-        case 30: dq_bf16(vx, ibs, y, tid); break;
+-        case 144: dq_tq<144>(vx, ibs, y, tid); break;
+-        case 145: dq_tq<145>(vx, ibs, y, tid); break;
+-        case 146: dq_tq<146>(vx, ibs, y, tid); break;
+-        case 147: dq_tqp<147>(vx, ibs, y, tid); break;
+-        case 148: dq_tqp<148>(vx, ibs, y, tid); break;
+-        case 149: dq_tqp<149>(vx, ibs, y, tid); break;
++#define STRATA_DQ_CASE(TY, DQ, ROW, IQ) case TY: DQ(vx, ibs, y, tid); break;
++        STRATA_DQ_TYPES(STRATA_DQ_CASE)
++#undef STRATA_DQ_CASE
+         default: break;
+     }
+ }
+@@ -3644,12 +3660,12 @@ __global__ void dequant_gu_kernel(int ty, const void* __restrict__ gate, const v
+ 
+ // the types dq_dispatch dequantizes
+ bool is_iq(int t) {
+-    return t == 16 || t == 17 || t == 18 || t == 20 || t == 21 || t == 22 || t == 23 || t == 29 || t == 42 || t == 10 || t == 11 ||
+-#ifdef STRATA_Q6K_EXPERTS
+-           t == 12 || t == 13 || t == 14 || t == 7 || t == 6 || t == 2 || t == 3 || t == 8 || t == 40 || t == 144 || t == 145 || t == 146 || t == 147 || t == 148 || t == 149;
+-#else
+-           t == 12 || t == 13 || t == 7 || t == 6 || t == 2 || t == 3 || t == 8 || t == 40 || t == 144 || t == 145 || t == 146 || t == 147 || t == 148 || t == 149;
+-#endif
++    switch (t) {
++#define STRATA_IQ_CASE(TY, DQ, ROW, IQ) case TY: return (IQ) != 0;
++        STRATA_DQ_TYPES(STRATA_IQ_CASE)
++#undef STRATA_IQ_CASE
++        default: return false;
++    }
+ }
+ // values per block of the types the grouped expert kernels take (0 = none)
+ int gu_qk(int t) {
+@@ -5653,33 +5669,9 @@ bool embed_type_supported(int t) noexcept { return is_iq(t) || t == 30 || t == 1
+ 
+ size_t iq_row_bytes(int t, int64_t n) noexcept {
+     switch (t) {
+-        case 16: return (size_t) (n / 256) * sizeof(block_iq2_xxs);
+-        case 17: return (size_t) (n / 256) * sizeof(block_iq2_xs);
+-        case 18: return (size_t) (n / 256) * sizeof(block_iq3_xxs);
+-        case 20: return (size_t) (n / 32) * sizeof(block_iq4_nl);
+-        case 21: return (size_t) (n / 256) * sizeof(block_iq3_s);
+-        case 22: return (size_t) (n / 256) * sizeof(block_iq2_s);
+-        case 29: return (size_t) (n / 256) * sizeof(block_iq1_m);
+-        case 23: return (size_t) (n / 256) * sizeof(block_iq4_xs);
+-        case 10: return (size_t) (n / 256) * sizeof(block_q2_K);
+-        case 11: return (size_t) (n / 256) * sizeof(block_q3_K);
+-        case 42: return (size_t) (n / 64) * sizeof(block_q2_0);
+-        case 12: return (size_t) (n / 256) * sizeof(block_q4_K);
+-        case 13: return (size_t) (n / 256) * sizeof(block_q5_K);
+-        case 14: return (size_t) (n / 256) * sizeof(block_q6_K);
+-        case 7: return (size_t) (n / 32) * sizeof(block_q5_1);
+-        case 6: return (size_t) (n / 32) * sizeof(block_q5_0);
+-        case 2: return (size_t) (n / 32) * sizeof(block_q4_0);
+-        case 3: return (size_t) (n / 32) * sizeof(block_q4_1);
+-        case 40: return (size_t) (n / 64) * sizeof(block_nvfp4);
+-        case 8: return (size_t) (n / 32) * sizeof(block_q8_0);
+-        case 30: return (size_t) n * 2;   // BF16: the token embedding only (iq_embed_rows, iq_dequant_f32)
+-        case 144: return (size_t) (n / 128) * sizeof(block_tq2_t);   // APR trellis types
+-        case 145: return (size_t) (n / 128) * sizeof(block_tqk6);
+-        case 146: return (size_t) (n / 128) * sizeof(block_tqk7);
+-        case 147: return (size_t) (n / 128) * sizeof(block_tqp5);
+-        case 148: return (size_t) (n / 128) * sizeof(block_tqp6);
+-        case 149: return (size_t) (n / 128) * sizeof(block_tqp7);
++#define STRATA_ROW_CASE(TY, DQ, ROW, IQ) case TY: return ROW;
++        STRATA_DQ_TYPES(STRATA_ROW_CASE)
++#undef STRATA_ROW_CASE
+         default: return 0;
+     }
+ }
+@@ -6862,17 +6854,22 @@ const char* i8_device_gcn() {
  struct I8Volta {
      bool on = false;
      size_t smem_sm = 0, reserved = 0;
@@ -8591,7 +8833,7 @@ index c479cc737..ff1c3fd2f 100644
      std::lock_guard<std::mutex> lk(mu);
      if (!done[dev]) {
          done[dev] = true;
-@@ -6881,7 +6889,7 @@ I8Volta i8_volta() {
+@@ -6881,7 +6878,7 @@ I8Volta i8_volta() {
          cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev);
          cudaDeviceGetAttribute(&sm, cudaDevAttrMaxSharedMemoryPerMultiprocessor, dev);
          if (cudaDeviceGetAttribute(&res, cudaDevAttrReservedSharedMemoryPerBlock, dev) != cudaSuccess) { cudaGetLastError(); res = 0; }
@@ -8600,7 +8842,7 @@ index c479cc737..ff1c3fd2f 100644
      }
      return per[dev];
  #endif
-@@ -7017,12 +7025,30 @@ void native_expert_i8(const NativeExpertLayout& L, const unsigned long long* grp
+@@ -7017,12 +7014,30 @@ void native_expert_i8(const NativeExpertLayout& L, const unsigned long long* grp
      if (tm != 5) tm = tm <= 2 ? 2 : tm == 3 ? 3 : tm >= 8 && b_ok && i8_tile8_type(L.gu_type) && i8_tile8_type(L.d_type) ? 8 : 4;   // (the K-quants and Q5_1 have no tile 8)
      // Volta (i8_expert_rule.hpp, i8_tile_two_blocks): the big-grid formats read their grid from global memory, and the pick is lowered to the largest tile that keeps two blocks
      // per multiprocessor (a tile set by STRATA_I8_TM is kept; STRATA_I8_SM70=0 turns both off)
@@ -8633,7 +8875,7 @@ index c479cc737..ff1c3fd2f 100644
      const int bm = tm == 8 ? 128 : tm == 5 ? 64 : 16 * tm;
      i8_tiles_kernel<<<1, 256, 0, s>>>(grp_start, n_groups, bm, tile_off);
      I8Args a{grp_ptr, grp_start, n_groups, tile_off, ent_tok, ent_dst, (const block_q8_1*) x_q8_1, hq, out, L,
-@@ -7201,9 +7227,22 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
+@@ -7201,9 +7216,22 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
      // call, grid_groups 1..cap) keeps the CUDA layout: V100, 0 groups 11.3 vs 6.5 us, 1 group of 2 29.6 vs 21.3
      const int em0 = (grid_groups > 0 && grid_groups < cap_groups) ? 0 : exp_mode();
  #endif
@@ -8657,7 +8899,7 @@ index c479cc737..ff1c3fd2f 100644
                            ((kExpLds16 && L.gu_type == 16) || L.gu_type == 17 || L.gu_type == 18 || L.gu_type == 20 ||
                             L.gu_type == 21 || L.gu_type == 22 || L.gu_type == 23 || L.gu_type == 29 || L.gu_type == 42 ||
                             L.gu_type == 8 || L.gu_type == 10 || L.gu_type == 11 || L.gu_type == 12 || L.gu_type == 13 ||
-@@ -7239,11 +7278,11 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
+@@ -7239,11 +7267,11 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
      }
  #endif
      // 147-verify STRATA_GU_SWIGLU=1: gate/up + SwiGLU + q8_1 in one launch where the CUDA layout's 16-lane kernel would run
@@ -8672,7 +8914,7 @@ index c479cc737..ff1c3fd2f 100644
  #endif
      if (gs_layout && !nib_layout(L) && g_exp_phase == 0 && !v1 && gu_swiglu_on() && !(expdec_mode() && !g_old_kernels && expdec_gu_ok(L))) {
          switch (L.gu_type) {
-@@ -7337,6 +7376,13 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
+@@ -7337,6 +7365,13 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
      check("native_expert_grouped/swiglu");
      }
      if (g_exp_phase == 1) return;

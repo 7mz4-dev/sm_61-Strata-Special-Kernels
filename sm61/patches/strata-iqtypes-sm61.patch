@@ -1,8 +1,7 @@
 diff --git a/engine/src/kernels/cuda/iq_kernels.cu b/engine/src/kernels/cuda/iq_kernels.cu
-index c479cc737..51106f1ff 100644
 --- a/engine/src/kernels/cuda/iq_kernels.cu
 +++ b/engine/src/kernels/cuda/iq_kernels.cu
-@@ -290,6 +290,32 @@ __device__ __forceinline__ float vec_dot_iq1_m_q8_1(const void* __restrict__ vbq
+@@ -293,6 +293,32 @@
      return d * ((sumi[0] + sumf[0]) * sc0 + (sumi[1] + sumf[1]) * sc1);
  }
  
@@ -35,7 +34,7 @@ index c479cc737..51106f1ff 100644
  __device__ __forceinline__ float vec_dot_iq4_nl_q8_1(const void* __restrict__ vbq, const block_q8_1* __restrict__ bq8_1,
                                                       const int& kbx, const int& iqs) {
      const block_iq4_nl* bq4 = (const block_iq4_nl*) vbq + kbx;
-@@ -882,6 +908,8 @@ template<> struct Fmt<23> { static constexpr int qk = 256, ipb = 8, step = 4;
+@@ -885,6 +911,8 @@
      __device__ static float dot(const void* v, const block_q8_1* y, int kbx, int iqs) { return vec_dot_iq4_xs_q8_1(v, y, kbx, iqs); } };
  template<> struct Fmt<22> { static constexpr int qk = 256, ipb = 8, step = 2;
      __device__ static float dot(const void* v, const block_q8_1* y, int kbx, int iqs) { return vec_dot_iq2_s_q8_1(v, y, kbx, iqs); } };
@@ -44,7 +43,15 @@ index c479cc737..51106f1ff 100644
  template<> struct Fmt<29> { static constexpr int qk = 256, ipb = 8, step = 1;
      __device__ static float dot(const void* v, const block_q8_1* y, int kbx, int iqs) { return vec_dot_iq1_m_q8_1(v, y, kbx, iqs); } };
  template<> struct Fmt<42> { static constexpr int qk = 64, ipb = 2, step = 1;
-@@ -924,18 +952,18 @@ STRATA_TQP_FMT(149)
+@@ -946,6 +974,7 @@
+     X(16, dq_iq2_xxs, STRATA_DQ_ROW(block_iq2_xxs, 256), 1) \
+     X(17, dq_iq2_xs, STRATA_DQ_ROW(block_iq2_xs, 256), 1) \
+     X(18, dq_iq3_xxs, STRATA_DQ_ROW(block_iq3_xxs, 256), 1) \
++    X(19, dq_iq1_s, STRATA_DQ_ROW(block_iq1_s, 256), 1) \
+     X(20, dq_iq4_nl, STRATA_DQ_ROW(block_iq4_nl, 32), 1) \
+     X(21, dq_iq3_s, STRATA_DQ_ROW(block_iq3_s, 256), 1) \
+     X(22, dq_iq2_s, STRATA_DQ_ROW(block_iq2_s, 256), 1) \
+@@ -964,18 +993,18 @@
  // The formats of each role, one list each so a type cannot be in one switch and missing from another.  Every
  // entry is a kernel template for each CUDA architecture of the build, hence two lists rather than one.
  #ifdef STRATA_Q6K_EXPERTS   // opt-in build (-DSTRATA_Q6K_EXPERTS=ON): one more instance per kernel, loaded at start
@@ -68,10 +75,11 @@ index c479cc737..51106f1ff 100644
  template<> struct Fmt<40> { static constexpr int qk = 64, ipb = 2, step = 4;     // NVFP4: 2 calls of 32 values
      __device__ static float dot(const void* v, const block_q8_1* y, int kbx, int iqs) { return vec_dot_nvfp4_q8_1(v, y, kbx, iqs); } };
  
-@@ -3281,6 +3309,22 @@ __device__ void dq_iq1_m(const void* vx, int64_t ibs, dst_t* yy, int tid) {
+@@ -3320,6 +3349,22 @@
+     grid32[1] = (grid32[0] >> 4) & 0x0f0f0f0f;
      grid32[0] &= 0x0f0f0f0f;
      for (int j = 0; j < 8; ++j) y[j] = cvt<dst_t>(d * (q[j] + delta));
- }
++}
 +// IQ1_S: 32 threads, each writes 8 values (il 0..3 = the sub-block's 4 grid lookups, ib 0..7 = the sub-block).
 +template<typename dst_t>
 +__device__ void dq_iq1_s(const void* vx, int64_t ibs, dst_t* yy, int tid) {
@@ -87,32 +95,6 @@ index c479cc737..51106f1ff 100644
 +    grid32[1] = (grid32[0] >> 4) & 0x0f0f0f0f;
 +    grid32[0] &= 0x0f0f0f0f;
 +    for (int j = 0; j < 8; ++j) y[j] = cvt<dst_t>(d * (q[j] + delta));
-+}
+ }
  template<typename dst_t>
  __device__ void dq_iq4_nl(const void* vx, int64_t ibs, dst_t* yy, int tid) {
-     const block_iq4_nl* x = (const block_iq4_nl*) vx + ibs * (QK_K / QK4_NL);
-@@ -3585,6 +3629,7 @@ __device__ __forceinline__ void dq_dispatch(int ty, const void* vx, int64_t ibs,
-         case 21: dq_iq3_s(vx, ibs, y, tid); break;
-         case 22: dq_iq2_s(vx, ibs, y, tid); break;
-         case 29: dq_iq1_m(vx, ibs, y, tid); break;
-+        case 19: dq_iq1_s(vx, ibs, y, tid); break;
-         case 23: dq_iq4_xs(vx, ibs, y, tid); break;
-         case 10: dq_q2_k(vx, ibs, y, tid); break;
-         case 11: dq_q3_k(vx, ibs, y, tid); break;
-@@ -3644,7 +3689,7 @@ __global__ void dequant_gu_kernel(int ty, const void* __restrict__ gate, const v
- 
- // the types dq_dispatch dequantizes
- bool is_iq(int t) {
--    return t == 16 || t == 17 || t == 18 || t == 20 || t == 21 || t == 22 || t == 23 || t == 29 || t == 42 || t == 10 || t == 11 ||
-+    return t == 16 || t == 17 || t == 18 || t == 19 || t == 20 || t == 21 || t == 22 || t == 23 || t == 29 || t == 42 || t == 10 || t == 11 ||
- #ifdef STRATA_Q6K_EXPERTS
-            t == 12 || t == 13 || t == 14 || t == 7 || t == 6 || t == 2 || t == 3 || t == 8 || t == 40 || t == 144 || t == 145 || t == 146 || t == 147 || t == 148 || t == 149;
- #else
-@@ -5660,6 +5705,7 @@ size_t iq_row_bytes(int t, int64_t n) noexcept {
-         case 21: return (size_t) (n / 256) * sizeof(block_iq3_s);
-         case 22: return (size_t) (n / 256) * sizeof(block_iq2_s);
-         case 29: return (size_t) (n / 256) * sizeof(block_iq1_m);
-+        case 19: return (size_t) (n / 256) * sizeof(block_iq1_s);
-         case 23: return (size_t) (n / 256) * sizeof(block_iq4_xs);
-         case 10: return (size_t) (n / 256) * sizeof(block_q2_K);
-         case 11: return (size_t) (n / 256) * sizeof(block_q3_K);
