@@ -1,7 +1,8 @@
 diff --git a/engine/src/kernels/cuda/iq_kernels.cu b/engine/src/kernels/cuda/iq_kernels.cu
+index ee64e9b..db56d42 100644
 --- a/engine/src/kernels/cuda/iq_kernels.cu
 +++ b/engine/src/kernels/cuda/iq_kernels.cu
-@@ -293,6 +293,32 @@
+@@ -293,6 +293,32 @@ __device__ __forceinline__ float vec_dot_iq1_m_q8_1(const void* __restrict__ vbq
      return d * ((sumi[0] + sumf[0]) * sc0 + (sumi[1] + sumf[1]) * sc1);
  }
  
@@ -34,16 +35,15 @@ diff --git a/engine/src/kernels/cuda/iq_kernels.cu b/engine/src/kernels/cuda/iq_
  __device__ __forceinline__ float vec_dot_iq4_nl_q8_1(const void* __restrict__ vbq, const block_q8_1* __restrict__ bq8_1,
                                                       const int& kbx, const int& iqs) {
      const block_iq4_nl* bq4 = (const block_iq4_nl*) vbq + kbx;
-@@ -885,6 +911,8 @@
-     __device__ static float dot(const void* v, const block_q8_1* y, int kbx, int iqs) { return vec_dot_iq4_xs_q8_1(v, y, kbx, iqs); } };
- template<> struct Fmt<22> { static constexpr int qk = 256, ipb = 8, step = 2;
-     __device__ static float dot(const void* v, const block_q8_1* y, int kbx, int iqs) { return vec_dot_iq2_s_q8_1(v, y, kbx, iqs); } };
-+template<> struct Fmt<19> { static constexpr int qk = 256, ipb = 8, step = 1;
-+    __device__ static float dot(const void* v, const block_q8_1* y, int kbx, int iqs) { return vec_dot_iq1_s_q8_1(v, y, kbx, iqs); } };
- template<> struct Fmt<29> { static constexpr int qk = 256, ipb = 8, step = 1;
-     __device__ static float dot(const void* v, const block_q8_1* y, int kbx, int iqs) { return vec_dot_iq1_m_q8_1(v, y, kbx, iqs); } };
- template<> struct Fmt<42> { static constexpr int qk = 64, ipb = 2, step = 1;
-@@ -946,6 +974,7 @@
+@@ -885,6 +911,7 @@ STRATA_FMT(42, 64, 2, 1, vec_dot_q2_0_q8_1)
+ STRATA_FMT(10, 256, 8, 1, vec_dot_q2_K_q8_1)
+ STRATA_FMT(11, 256, 8, 1, vec_dot_q3_K_q8_1)
+ STRATA_FMT(12, 256, QI4_K / VDR_Q4_K, VDR_Q4_K, vec_dot_q4_K_q8_1)
++STRATA_FMT(19, 256, 8, 1, vec_dot_iq1_s_q8_1)
+ STRATA_FMT(13, 256, QI5_K / VDR_Q5_K, VDR_Q5_K, vec_dot_q5_K_q8_1)
+ STRATA_FMT(14, 256, QI6_K / VDR_Q6_K, VDR_Q6_K, vec_dot_q6_K_q8_1)
+ STRATA_FMT(7, 32, QI5_1 / VDR_Q5_1, VDR_Q5_1, vec_dot_q5_1_q8_1)
+@@ -923,6 +950,7 @@ STRATA_FMT(149, 128, 8, 4, vec_dot_tqp_q8_1<149>)
      X(16, dq_iq2_xxs, STRATA_DQ_ROW(block_iq2_xxs, 256), 1) \
      X(17, dq_iq2_xs, STRATA_DQ_ROW(block_iq2_xs, 256), 1) \
      X(18, dq_iq3_xxs, STRATA_DQ_ROW(block_iq3_xxs, 256), 1) \
@@ -51,35 +51,25 @@ diff --git a/engine/src/kernels/cuda/iq_kernels.cu b/engine/src/kernels/cuda/iq_
      X(20, dq_iq4_nl, STRATA_DQ_ROW(block_iq4_nl, 32), 1) \
      X(21, dq_iq3_s, STRATA_DQ_ROW(block_iq3_s, 256), 1) \
      X(22, dq_iq2_s, STRATA_DQ_ROW(block_iq2_s, 256), 1) \
-@@ -964,18 +993,18 @@
- // The formats of each role, one list each so a type cannot be in one switch and missing from another.  Every
- // entry is a kernel template for each CUDA architecture of the build, hence two lists rather than one.
- #ifdef STRATA_Q6K_EXPERTS   // opt-in build (-DSTRATA_Q6K_EXPERTS=ON): one more instance per kernel, loaded at start
--#define STRATA_GU_FMTS(X) X(16) X(17) X(18) X(20) X(21) X(22) X(23) X(29) X(42) X(10) X(11) X(12) X(13) X(14) X(6) X(2) X(3) X(8) X(40) X(144) X(145) X(147) X(148) X(149)
-+#define STRATA_GU_FMTS(X) X(16) X(17) X(18) X(19) X(20) X(21) X(22) X(23) X(29) X(42) X(10) X(11) X(12) X(13) X(14) X(6) X(2) X(3) X(8) X(40) X(144) X(145) X(147) X(148) X(149)
+@@ -945,11 +973,11 @@ STRATA_FMT(149, 128, 8, 4, vec_dot_tqp_q8_1<149>)
  #else
--#define STRATA_GU_FMTS(X) X(16) X(17) X(18) X(20) X(21) X(22) X(23) X(29) X(42) X(10) X(11) X(12) X(13) X(6) X(2) X(3) X(8) X(40) X(144) X(145) X(147) X(148) X(149)
-+#define STRATA_GU_FMTS(X) X(16) X(17) X(18) X(19) X(20) X(21) X(22) X(23) X(29) X(42) X(10) X(11) X(12) X(13) X(6) X(2) X(3) X(8) X(40) X(144) X(145) X(147) X(148) X(149)
+ #define STRATA_Q6K_FMT(X)
  #endif
+-#define STRATA_GU_FMTS(X) X(16) X(17) X(18) X(20) X(21) X(22) X(23) X(29) X(42) X(10) X(11) X(12) X(13) STRATA_Q6K_FMT(X) X(6) X(2) X(3) X(8) X(40) X(144) X(145) X(147) X(148) X(149)
++#define STRATA_GU_FMTS(X) X(16) X(17) X(18) X(19) X(20) X(21) X(22) X(23) X(29) X(42) X(10) X(11) X(12) X(13) STRATA_Q6K_FMT(X) X(6) X(2) X(3) X(8) X(40) X(144) X(145) X(147) X(148) X(149)
  // Q5_K / Q6_K downs: Qwen3.6-35B-A3B (FF 512, whole 256-blocks per row); Flash-Next's FF 640 never selects them
  // Q4_K / IQ3_XXS / IQ3_S / Q3_K / Q2_K as well: Unsloth UD-* and heretic down experts
- #ifdef STRATA_Q6K_EXPERTS
--#define STRATA_D_FMTS(X) X(18) X(20) X(21) X(23) X(42) X(7) X(6) X(10) X(11) X(12) X(2) X(3) X(8) X(13) X(14) X(40) X(144) X(146) X(147) X(148) X(149)
-+#define STRATA_D_FMTS(X) X(16) X(17) X(18) X(19) X(20) X(21) X(22) X(23) X(29) X(42) X(7) X(6) X(10) X(11) X(12) X(2) X(3) X(8) X(13) X(14) X(40) X(144) X(146) X(147) X(148) X(149)
- #else
--#define STRATA_D_FMTS(X) X(18) X(20) X(21) X(23) X(42) X(7) X(6) X(10) X(11) X(12) X(2) X(3) X(8) X(13) X(40) X(144) X(146) X(147) X(148) X(149)
-+#define STRATA_D_FMTS(X) X(16) X(17) X(18) X(19) X(20) X(21) X(22) X(23) X(29) X(42) X(7) X(6) X(10) X(11) X(12) X(2) X(3) X(8) X(13) X(40) X(144) X(146) X(147) X(148) X(149)
- #endif
+-#define STRATA_D_FMTS(X) X(18) X(20) X(21) X(23) X(42) X(7) X(6) X(10) X(11) X(12) X(2) X(3) X(8) X(13) STRATA_Q6K_FMT(X) X(40) X(144) X(146) X(147) X(148) X(149)
 -#define STRATA_MMVQ_FMTS(X) X(16) X(17) X(18) X(20) X(21) X(22) X(23) X(29) X(42) X(10) X(11) X(12) X(13) X(7) X(6) X(2) X(3) X(8) X(40) X(144) X(145) X(146) X(147) X(148) X(149)
++#define STRATA_D_FMTS(X) X(16) X(17) X(18) X(19) X(20) X(21) X(22) X(23) X(29) X(42) X(7) X(6) X(10) X(11) X(12) X(2) X(3) X(8) X(13) STRATA_Q6K_FMT(X) X(40) X(144) X(146) X(147) X(148) X(149)
 +#define STRATA_MMVQ_FMTS(X) X(16) X(17) X(18) X(19) X(20) X(21) X(22) X(23) X(29) X(42) X(10) X(11) X(12) X(13) X(7) X(6) X(2) X(3) X(8) X(40) X(144) X(145) X(146) X(147) X(148) X(149)
- template<> struct Fmt<40> { static constexpr int qk = 64, ipb = 2, step = 4;     // NVFP4: 2 calls of 32 values
-     __device__ static float dot(const void* v, const block_q8_1* y, int kbx, int iqs) { return vec_dot_nvfp4_q8_1(v, y, kbx, iqs); } };
+ STRATA_FMT(40, 64, 2, 4, vec_dot_nvfp4_q8_1)     // NVFP4: 2 calls of 32 values
  
-@@ -3320,6 +3349,22 @@
-     grid32[1] = (grid32[0] >> 4) & 0x0f0f0f0f;
+ __device__ __forceinline__ float warp_sum(float v) {
+@@ -3294,6 +3322,22 @@ __device__ void dq_iq1_m(const void* vx, int64_t ibs, dst_t* yy, int tid) {
      grid32[0] &= 0x0f0f0f0f;
      for (int j = 0; j < 8; ++j) y[j] = cvt<dst_t>(d * (q[j] + delta));
-+}
+ }
 +// IQ1_S: 32 threads, each writes 8 values (il 0..3 = the sub-block's 4 grid lookups, ib 0..7 = the sub-block).
 +template<typename dst_t>
 +__device__ void dq_iq1_s(const void* vx, int64_t ibs, dst_t* yy, int tid) {
@@ -95,6 +85,7 @@ diff --git a/engine/src/kernels/cuda/iq_kernels.cu b/engine/src/kernels/cuda/iq_
 +    grid32[1] = (grid32[0] >> 4) & 0x0f0f0f0f;
 +    grid32[0] &= 0x0f0f0f0f;
 +    for (int j = 0; j < 8; ++j) y[j] = cvt<dst_t>(d * (q[j] + delta));
- }
++}
  template<typename dst_t>
  __device__ void dq_iq4_nl(const void* vx, int64_t ibs, dst_t* yy, int tid) {
+     const block_iq4_nl* x = (const block_iq4_nl*) vx + ibs * (QK_K / QK4_NL);
