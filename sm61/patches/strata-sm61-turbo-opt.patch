@@ -76,6 +76,22 @@ index cc1bb0d91..69963ccf3 100644
      /// HIP gfx103x (prompt_f16()): bf16() takes X as the FP16 image the prompt path's kernels write (set_act_f16),
      /// and bf16() / f16() / native() run the GEMM with FP16 out (rocBLAS's tuned kernels there), widened in place in
      /// Y's own rows.  Off (default): every call is what it was.  Set by Prefill::init, together with set_act_f16.
+diff --git a/engine/src/core/expert_source.cpp b/engine/src/core/expert_source.cpp
+index 51cd4ce1b..42cde52a5 100644
+--- a/engine/src/core/expert_source.cpp
++++ b/engine/src/core/expert_source.cpp
+@@ -4484,7 +4484,10 @@ bool FileExpertSource::pin_cache_complement(
+                 // STRATA_NUMA_SPLIT: a 2 MiB huge page would put several slices on its toucher's node, so the arena
+                 // takes 4 KiB pages (one call, no VMA split)
+                 if (arena != nullptr && numa.place) {
+-                    if (madvise(arena, (size_t) ((bytes + page - 1) / page * page), MADV_NOHUGEPAGE) != 0)
++                    const char* hp_env = std::getenv("STRATA_ARENA_HUGEPAGE");   // opt-in: huge pages for the arena
++                    const bool want_hp = hp_env != nullptr && hp_env[0] == '1' && hp_env[1] == '\0';
++                    if (madvise(arena, (size_t) ((bytes + page - 1) / page * page),
++                                want_hp ? MADV_HUGEPAGE : MADV_NOHUGEPAGE) != 0)
+                         std::fprintf(stderr, "FileExpertSource: WARNING: madvise(MADV_NOHUGEPAGE) on the complement "
+                                              "failed (errno %d)\n", errno);
+                 }
 diff --git a/engine/src/core/layer.cpp b/engine/src/core/layer.cpp
 index 28e602781..d24de70b8 100644
 --- a/engine/src/core/layer.cpp
@@ -100,6 +116,74 @@ index 28e602781..d24de70b8 100644
          } else if (steer) {
              // the write the next layer's fused read would have folded, then the vector
              strata::kernels::cvec_apply(bb.R, layer, 1, g.hc * g.n_embd, bb.block_out, g.n_embd, bb.inject2, g.hc,
+diff --git a/engine/src/core/nv_defaults.cpp b/engine/src/core/nv_defaults.cpp
+index 0a80fdecb..053cbfe72 100644
+--- a/engine/src/core/nv_defaults.cpp
++++ b/engine/src/core/nv_defaults.cpp
+@@ -173,6 +173,47 @@ std::vector<std::pair<std::string, std::string>> nv_default_env(int major, int m
+             {"STRATA_FUSE_DECODE", "1"},         // -1.3
+             {"STRATA_GR_UP75", "1"},             // -1.2
+         };
++    } else if (mj == 6 && mn == 1) {
++        // Pascal GTX 1080 Ti (sm_61): bit-exact decode fusion table. STRATA_Q8_SM60 / STRATA_MTP_Q8_SM60 stay out (OOM/regression on 11 GiB).
++        if (off("STRATA_SM61_PERF") || defaults026) return t;
++        t = {
++            {"STRATA_CPU_DECODE_ONCE", "1"},
++            {"STRATA_ADAPT_NOWAIT", "1"},
++            {"STRATA_ADAPT_LAG", "2"},
++            {"STRATA_SIDE_MIXER", "2"},
++            {"STRATA_FUSE_WAIT", "2"},
++            {"STRATA_B6_MMVQ_ROWS", "1"},
++            {"STRATA_FUSE_DECODE", "1"},
++            {"STRATA_GR_UP75", "1"},
++            {"STRATA_ROW_PF", "4096"},           // bit-exact row prefetch, cold-expert CPU decode (+14.2 tok/s cold, Sweep 7)
++            {"STRATA_SPEC_COST", "1"},
++            {"STRATA_HC_UPMIX", "1"},
++            {"STRATA_DEQUANT_SIDE", "1"},
++            {"STRATA_QFUSE", "1"},
++            {"STRATA_LFUSE", "1"},
++            {"STRATA_PLE_COMPACT", "1"},
++            {"STRATA_PLE_COPY_STREAM", "1"},
++            {"STRATA_GU_SWIGLU", "1"},
++            {"STRATA_QSA_ROWS", "1"},
++            {"STRATA_ATTN_DAILY", "1"},
++            {"STRATA_Q80_ROWS1", "1"},
++            {"STRATA_EXP_MODE", "8"},
++            {"STRATA_ADAPT_OVERLAP", "1"},
++            {"STRATA_TSUM", "1"},
++            {"STRATA_SMALL_UNR", "3"},
++            {"STRATA_GR_NORM_FAST", "1"},
++            {"STRATA_GDN_SPLIT", "1"},
++            {"STRATA_SH_STREAM", "1"},
++            {"STRATA_NO_MMVQ_ROWS2", "1"},
++            {"STRATA_CPU_IQ_ALL_EXACT1", "1"},
++            {"STRATA_GR_Q8_DOWN_MODE", "2"},
++            {"STRATA_GR_Q8_UP_COLS", "16"},
++            {"STRATA_GR_Q8_UP_MODE", "2"},
++            {"STRATA_SCORES_HALVE", "1"},
++            {"STRATA_SCORES_THREAD", "1"},
++            {"STRATA_TOPK_SAMPLE", "1"},
++            {"STRATA_SELECT_LONG", "1"},
++        };
+     } else if (mj == 12 && mn == 1) {
+         // GB10 (NVIDIA DGX Spark, 48 SMs, unified memory): only what was measured on that part goes in.  New in 0.2.7.1, so
+         // STRATA_DEFAULTS=026 (the master switch of everything since 0.2.6) leaves the table out, like STRATA_SM121_PERF=0.
+@@ -245,11 +286,12 @@ std::vector<std::string> apply_nv_defaults(int major, int minor, uint64_t main_v
+         // paths they replace (24 of 24 greedy answers were identical on the Spark; no KL run), so the line does not say "exact".
+         const bool sm120 = mj == 12 && mn == 0;
+         const bool sm70 = mj == 7 && mn == 0;
++        const bool sm61 = mj == 6 && mn == 1;
+         // ADAPT_FETCH (a card of 16 GiB or less) is not bit-exact either: the line then says so and names its own way back
+         std::fprintf(stderr, "strata: %s: %zu %sspeed switches on by default (%s=0 turns them off%s; a switch you set is kept%s): ",
+-                     sm86 ? "sm_86 (Ampere)" : sm89 ? "sm_89 (Ada)" : sm121 ? "sm_121 (GB10)" : sm120 ? "sm_120 (Blackwell)" : sm70 ? "sm_70 (Volta)" : "sm_60 (Pascal)", set.size(), sm121 || fetch_set ? "" : "exact ",
+-                     sm86 ? "STRATA_SM86_PERF" : sm89 ? "STRATA_SM89_PERF" : sm121 ? "STRATA_SM121_PERF" : sm120 ? "STRATA_SM120_PERF" : sm70 ? "STRATA_SM70_PERF" : "STRATA_SM60_PERF",
+-                     sm89 || sm121 || sm120 || sm70 ? ", as does STRATA_DEFAULTS=026" : "",
++                     sm86 ? "sm_86 (Ampere)" : sm89 ? "sm_89 (Ada)" : sm121 ? "sm_121 (GB10)" : sm120 ? "sm_120 (Blackwell)" : sm70 ? "sm_70 (Volta)" : sm61 ? "sm_61 (Pascal)" : "sm_60 (Pascal)", set.size(), sm121 || fetch_set ? "" : "exact ",
++                     sm86 ? "STRATA_SM86_PERF" : sm89 ? "STRATA_SM89_PERF" : sm121 ? "STRATA_SM121_PERF" : sm120 ? "STRATA_SM120_PERF" : sm70 ? "STRATA_SM70_PERF" : sm61 ? "STRATA_SM61_PERF" : "STRATA_SM60_PERF",
++                     sm89 || sm121 || sm120 || sm70 || sm61 ? ", as does STRATA_DEFAULTS=026" : "",
+                      fetch_set ? "; ADAPT_FETCH is on because this card has 16 GiB of memory or less, it does not give bit-for-bit the same text, STRATA_ADAPT_FETCH=0 turns it off" : "");
+         for (size_t i = 0; i < set.size(); ++i) std::fprintf(stderr, "%s%s", i ? " " : "", set[i].c_str() + 7);
+         std::fprintf(stderr, "\n");
 diff --git a/engine/src/core/verify.cpp b/engine/src/core/verify.cpp
 index 5d5fef8b4..7b76caaa3 100644
 --- a/engine/src/core/verify.cpp
@@ -171,6 +255,159 @@ index 5d5fef8b4..7b76caaa3 100644
              }
          } else if (cvec().covers(l)) {
              cvec_apply(Rt(tb), l, n, HC * N, bo_ + tb * N, N, inj2_ + tb * HC, HC, true, cs);
+diff --git a/engine/src/kernels/cpu/iq_avx2.cpp b/engine/src/kernels/cpu/iq_avx2.cpp
+index 9aad0725b..8858d5ee8 100644
+--- a/engine/src/kernels/cpu/iq_avx2.cpp
++++ b/engine/src/kernels/cpu/iq_avx2.cpp
+@@ -461,6 +461,7 @@ void iq256_gu_rows_exact_one(int type, const uint8_t* blob, size_t gu_row, size_
+     if (vnni_on()) {
+         if (type == 16) vnni::gu_ggml_one<16>(blob, gu_row, up_off, n, y, ff, r0, r1);
+         else if (type == 17) vnni::gu_ggml_one<17>(blob, gu_row, up_off, n, y, ff, r0, r1);
++        else if (type == 23) vnni::gu_ggml_one<23>(blob, gu_row, up_off, n, y, ff, r0, r1);
+         else if (type == 18) {
+             if (iq256_variant() & kIq256Gather) vnni::gu_ggml_one<118>(blob, gu_row, up_off, n, y, ff, r0, r1);
+             else vnni::gu_ggml_one<18>(blob, gu_row, up_off, n, y, ff, r0, r1);
+@@ -476,6 +477,7 @@ void iq256_gu_rows_exact_one(int type, const uint8_t* blob, size_t gu_row, size_
+ #endif
+     if (type == 16) plain::gu_ggml_one<16>(blob, gu_row, up_off, n, y, ff, r0, r1);
+     else if (type == 17) plain::gu_ggml_one<17>(blob, gu_row, up_off, n, y, ff, r0, r1);
++    else if (type == 23) plain::gu_ggml_one<23>(blob, gu_row, up_off, n, y, ff, r0, r1);
+     else if (type == 18) {
+         if (iq256_variant() & kIq256Gather) plain::gu_ggml_one<118>(blob, gu_row, up_off, n, y, ff, r0, r1);
+         else plain::gu_ggml_one<18>(blob, gu_row, up_off, n, y, ff, r0, r1);
+diff --git a/engine/src/kernels/cpu/iq_avx2_rows.inl b/engine/src/kernels/cpu/iq_avx2_rows.inl
+index 6c6eb02c1..1d2e18942 100644
+--- a/engine/src/kernels/cpu/iq_avx2_rows.inl
++++ b/engine/src/kernels/cpu/iq_avx2_rows.inl
+@@ -532,9 +532,102 @@ void dot_rows_wide_iq1m(const uint8_t* w, size_t row_bytes, int n, const void* c
+     }
+ }
+ 
++// ---- opt-in decode-once rows for the main engine (STRATA_CPU_DECODE_ONCE=1, off when unset), T >= 5 tokens (verify windows).
++// A weight block is decoded ONCE into a small L1 stack buffer (8 x {grid, sign, scale}, 768 B); every token then runs against it in
++// strips of 4 tokens (4 integer accumulators, no YMM spill), so the block is read from DDR4/L3 and decoded once however many tokens
++// there are (the T>=5 default re-reads it per group of 4).  The float order is row_dot's non-EX order exactly: integer sums per
++// 256-block (exact, order-free), dx = f16(d) * K, accf = fma(dx * y.d, cvt(sum), accf), hsum8 at the end - bit-identical.
++// Not for IQ2_XS (17: its own decode) or IQ1_M (29); EX rows keep their paths.
++inline bool cpu_decode_once_enabled() {
++    static const bool on = [] {
++        const char* v = std::getenv("STRATA_CPU_DECODE_ONCE");
++        return v && v[0] == '1' && v[1] == 0;
++    }();
++    return on;
++}
++
++constexpr int kOnceTokens = 16;
++
++template <int S> STRATA_ROWS_FN
++inline void once_strip(const __m256i* g, const __m256i* sg, const __m256i* sc, int i, const block_q8_K* const* y,
++                       float dx, __m256* accf) {
++    __m256i a[S];
++    for (int t = 0; t < S; ++t) a[t] = _mm256_setzero_si256();
++    for (int k = 0; k < 8; ++k)
++        for (int t = 0; t < S; ++t) {
++            const __m256i yv = _mm256_loadu_si256((const __m256i*) (y[t][i].qs + 32 * k));
++            a[t] = madd_add(a[t], _mm256_maddubs_epi16(g[k], _mm256_sign_epi8(yv, sg[k])), sc[k]);
++        }
++    for (int t = 0; t < S; ++t)
++        accf[t] = _mm256_fmadd_ps(_mm256_set1_ps(dx * y[t][i].d), _mm256_cvtepi32_ps(a[t]), accf[t]);
++}
++
++// one row against T <= kOnceTokens tokens
++template <int TY> STRATA_ROWS_FN
++inline void row_dot_once(const uint8_t* row, int nblocks, const block_q8_K* const* y, int T, float* res) {
++    const int pf = prefetch_distance();
++    __m256 accf[kOnceTokens];
++    for (int t = 0; t < T; ++t) accf[t] = _mm256_setzero_ps();
++    for (int i = 0; i < nblocks; ++i) {
++        const uint8_t* blk = row + (size_t) i * Fmt32<TY>::bytes;
++        rows_ahead(blk, pf);
++        __m256i g[8], sg[8], sc[8];
++        for (int j = 0; j < 4; ++j)
++            for (int half = 0; half < 2; ++half) Fmt32<TY>::decode(blk, j, half, g[2 * j + half], sg[2 * j + half], sc[2 * j + half]);
++        const float dx = h2f(u16(blk)) * Fmt32<TY>::K;
++        for (int t0 = 0; t0 < T; t0 += 4) {
++            switch (T - t0 < 4 ? T - t0 : 4) {
++                case 1: once_strip<1>(g, sg, sc, i, y + t0, dx, accf + t0); break;
++                case 2: once_strip<2>(g, sg, sc, i, y + t0, dx, accf + t0); break;
++                case 3: once_strip<3>(g, sg, sc, i, y + t0, dx, accf + t0); break;
++                default: once_strip<4>(g, sg, sc, i, y + t0, dx, accf + t0); break;
++            }
++        }
++    }
++    for (int t = 0; t < T; ++t) res[t] = hsum8(accf[t]);
++}
++
++template <int TY> STRATA_ROWS_FN
++void dot_rows_once(const uint8_t* w, size_t row_bytes, int n, const void* const* act, int T, float* const* out, int r0, int r1) {
++    const int nb = n / QK_K;
++    for (int t0 = 0; t0 < T; t0 += kOnceTokens) {
++        const int tt = T - t0 < kOnceTokens ? T - t0 : kOnceTokens;
++        const block_q8_K* y[kOnceTokens];
++        for (int t = 0; t < tt; ++t) y[t] = (const block_q8_K*) act[t0 + t];
++        float res[kOnceTokens];
++        for (int r = r0; r < r1; ++r) {
++            row_dot_once<TY>(w + (size_t) r * row_bytes, nb, y, tt, res);
++            for (int t = 0; t < tt; ++t) out[t0 + t][r] = res[t];
++        }
++    }
++}
++
++template <int TY> STRATA_ROWS_FN
++void gu_rows_once(const uint8_t* blob, size_t gu_row, size_t up_off, int n, const void* const* act, int T, float* const* ff,
++                  int r0, int r1) {
++    const int nb = n / QK_K;
++    for (int t0 = 0; t0 < T; t0 += kOnceTokens) {
++        const int tt = T - t0 < kOnceTokens ? T - t0 : kOnceTokens;
++        const block_q8_K* y[kOnceTokens];
++        for (int t = 0; t < tt; ++t) y[t] = (const block_q8_K*) act[t0 + t];
++        float g[kOnceTokens], u[kOnceTokens];
++        for (int r = r0; r < r1; ++r) {
++            row_dot_once<TY>(blob + (size_t) r * gu_row, nb, y, tt, g);
++            row_dot_once<TY>(blob + up_off + (size_t) r * gu_row, nb, y, tt, u);
++            for (int t = 0; t < tt; ++t) ff[t0 + t][r] = (g[t] / (1.f + std::exp(-g[t]))) * u[t];
++        }
++    }
++}
++
+ template <int TY, bool EX> STRATA_ROWS_FN
+ void gu_rows_nt(int nt, const uint8_t* blob, size_t gu_row, size_t up_off, int n, const void* const* act,
+                 float* const* ff, int r0, int r1) {
++    if constexpr (!EX && TY != 17 && TY != 29) {
++        if (nt >= 5 && cpu_decode_once_enabled()) {
++            gu_rows_once<TY>(blob, gu_row, up_off, n, act, nt, ff, r0, r1);
++            return;
++        }
++    }
+     switch (nt) {
+         case 1: gu_rows<TY, 1, EX>(blob, gu_row, up_off, n, act, ff, r0, r1); break;
+         case 2: gu_rows<TY, 2, EX>(blob, gu_row, up_off, n, act, ff, r0, r1); break;
+@@ -557,6 +650,12 @@ void dot_rows_nt(int nt, const uint8_t* w, size_t row_bytes, int n, const void*
+             return;
+         }
+     }
++    if constexpr (!EX && TY != 17 && TY != 29) {
++        if (nt >= 5 && cpu_decode_once_enabled()) {
++            dot_rows_once<TY>(w, row_bytes, n, act, nt, out, r0, r1);
++            return;
++        }
++    }
+     switch (nt) {
+         case 1: dot_rows<TY, 1, EX>(w, row_bytes, n, act, out, r0, r1); break;
+         case 2: dot_rows<TY, 2, EX>(w, row_bytes, n, act, out, r0, r1); break;
+diff --git a/engine/src/kernels/cpu/native_expert.cpp b/engine/src/kernels/cpu/native_expert.cpp
+index e842702ab..1075b46da 100644
+--- a/engine/src/kernels/cpu/native_expert.cpp
++++ b/engine/src/kernels/cpu/native_expert.cpp
+@@ -592,7 +592,7 @@ void native_gu_rows_impl(const NativeFmt& f, const uint8_t* blob, const void* co
+     // only where ggml's dot runs today (below the #152 multi-token rule): with STRATA_IQ_MT_MIN=1 a lone token keeps the
+     // multi-token kernel, so a token's rows still do not depend on how many tokens share its expert
+     if (exact_one && nt == 1 && nt < native_gu_mt_min(f.gu_type) && avx2 && !cpu_avx512_ok() &&
+-        (f.gu_type == 16 || f.gu_type == 17 || f.gu_type == 18 || f.gu_type == 21 || f.gu_type == 22)) {
++        (f.gu_type == 16 || f.gu_type == 17 || f.gu_type == 18 || f.gu_type == 21 || f.gu_type == 22 || f.gu_type == 23)) {
+         static std::once_flag announced;
+         std::call_once(announced, [] { std::fprintf(stderr, "strata ab: GATE=STRATA_CPU_IQ_ALL_EXACT1 active=1\n"); });
+         iq256_gu_rows_exact_one(f.gu_type, blob, f.gu_row, f.up_off, (int) f.n_embd, act[0], ff[0], r0, r1);
 diff --git a/engine/src/kernels/cuda/cvec.cu b/engine/src/kernels/cuda/cvec.cu
 index 3f5fe7647..6df951b21 100644
 --- a/engine/src/kernels/cuda/cvec.cu

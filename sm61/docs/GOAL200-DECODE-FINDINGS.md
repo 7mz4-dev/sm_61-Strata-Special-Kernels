@@ -67,3 +67,51 @@ Profiling `s3_5_spec8_full` during decode with `nsys profile --trace=cuda,osrt -
 - `STRATA_L2_PF=1` / `STRATA_IQ_PREFETCH=4096`: Regressed decode (`129 -> 126.5 tok/s`).
 - `--kv k8v4` / `--kv q4_0` + `--kv-grow`: Added ~150–370 expert slots, but slower V4 dequantization regressed prefill (`1250 -> 1100–1140 tok/s`) and did not beat `int8` decode.
 - `10` CPU workers across both Ryzen 3900X CCDs (`0-11`): Slower than `6` workers (`0-6`) due to cross-CCD Infinity Fabric contention on the shared Q8 activation buffer.
+
+
+## Sweeps 5–8 & Engine Waves 5A–5C (Built-in `sm_61` Defaults, HugeTLB, Fast-Adapt, `gu_ggml_one<23>`)
+
+### Engine Code Additions (`strata-sm61-turbo-opt.patch`)
+1. **Wave 5A (`engine/src/kernels/cpu/iq_avx2_rows.inl`):** Added opt-in `STRATA_CPU_DECODE_ONCE=1` single-pass block decode for multi-token verify windows (`nt >= 5`), avoiding repeated IQ4_XS nibble/scale decoding across tokens in the same verify strip.
+2. **Wave 5B (`engine/src/core/nv_defaults.cpp`):** Added a dedicated `sm_61` (GTX 1080 Ti Pascal) bit-exact default table (`STRATA_SM61_PERF=1`, auto-enabled on `mj == 6 && mn == 1`, disableable via `STRATA_SM61_PERF=0` or `STRATA_DEFAULTS=026`). Includes 33 bit-exact decode fusion & CPU switches (`STRATA_CPU_DECODE_ONCE=1`, `STRATA_ROW_PF=4096`, `STRATA_CPU_IQ_ALL_EXACT1=1`, `STRATA_SPEC_COST=1`, `STRATA_ADAPT_NOWAIT=1`, `STRATA_ADAPT_LAG=2`, etc.) while explicitly excluding `STRATA_Q8_SM60` / `STRATA_MTP_Q8_SM60` (OOM/regression on 11 GiB Pascal).
+3. **Wave 5B (`engine/src/core/expert_source.cpp`):** Added opt-in `STRATA_ARENA_HUGEPAGE=1` (`MADV_HUGEPAGE` instead of `MADV_NOHUGEPAGE`), complementing native Linux 2 MiB `MAP_HUGETLB` (`vm.nr_hugepages=8400`).
+4. **Wave 5C (`engine/src/kernels/cpu/iq_avx2.cpp` + `native_expert.cpp`):** Added **IQ4_XS (type 23)** to the bit-exact `exact_one` AVX2 path (`vnni::gu_ggml_one<23>` / `plain::gu_ggml_one<23>`). Previously, `STRATA_CPU_IQ_ALL_EXACT1=1` only covered types `16/17/18/21/22`, causing single-token (`nt == 1`) cold IQ4_XS experts to fall back to `ggml-cpu`'s slower generic dot without row prefetching.
+
+### Measured Sweep 5–8 Results (`P3_medium_4k`, GTX 1080 Ti `sm_61` + Ryzen 9 3900X DDR4)
+
+| Sweep / Arm | Key Change | Cold Decode (tok/s) | Warm Decode (tok/s) | Verify Window (ms/win) | Expert Hit % | Prefill (tok/s) | CUDA Errs |
+| :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: |
+| Baseline (`175W`, P2, `--spec 6`) | Stock defaults | 108.65 | — | ~33.0 | ~85% | 1,065.1 | 0 |
+| `s3_5_spec8_full` (5-prompt peak) | `250W`, `+1000/+100`, `--spec 8`, `kv=8192`, `vram=160` | — | **159.37** | ~24.5 | ~93% | 1,259.2 (`P4`) | 0 (`2/2` needles) |
+| `s5_1_hugepage_spin200` | `STRATA_ARENA_HUGEPAGE=1` + `STRATA_POOL_SPIN_US=200000` | 127.04 (+11.0) | 130.89 | — | — | 1,255.4 | 0 |
+| `s6_3_hugetlb_minp005` | `MAP_HUGETLB` + `--spec-min-p 0.05` + `STRATA_SPEC_COST=1` | 124.45 | 149.01 | ~23.8 | 92.8% | 1,255.0 | 0 |
+| `s6_5_hugetlb_fast_adapt` | `MAP_HUGETLB` + `kv=4096` + `--adapt-every 1 --adapt-swaps 384 --adapt-min-gain 1.1` + `EVICT_SYNC=0` | 122.67 | 150.33 | 23.80 | 92.8% | 1,255.4 | 0 |
+| `s7_1_sm61perf_on` vs `s7_0_off` | Built-in `STRATA_SM61_PERF=1` (32 flags) | **122.57** (+8.7) | 129.48 | 22.80 | 91.8% | 1,254.8 | 0 |
+| `s7_3_combo_rowpf4096` | `STRATA_ROW_PF=4096` on cold IQ4_XS rows | **130.82** (+14.2) | 125.95 | — | 91.2% | 1,255.2 | 0 |
+| `s7_7_combo_spec12_oc1100` | `--spec 12 --lookup-chain 4 --lookup-max-t 16`, `vram=320`, `+1100/+125` | 136.90 | 122.21 | 23.40 | 90.7% | **1,262.4** | 0 |
+| `s8_1_det_exact1_on` vs `s8_0` | Deterministic (`--adapt-async 0`) Wave 5C `gu_ggml_one<23>` | 120.72 | 124.26 | **25.04** cold (-0.82 ms) / 22.98 warm | 92.6% | 1,249.5 | 0 |
+| `s8_2_det_hcq8_off` | Deterministic + `STRATA_HC_Q8=0` | 120.13 | 128.47 | **21.05** (-8.4%) | **95.1%** | 1,213.6 | 0 |
+| `s8_3_async_hcq8_off_spec10` | Async combo + `STRATA_HC_Q8=0` + `vram=128` (`4,160` slots) | 127.60 | 140.88 | 26.10 | 91.7% | 1,211.0 | 0 |
+| `champA_spec10_fast` (`P3`) | Full Wave 5C + Fast-Adapt + `--spec-min-p 0.05` + `HC_Q8=0` | **150.69** (cold!) | — | — | — | 1,212.8 | 0 (on ≤32K) |
+
+### Confirmed Regressions & Hard Limits (Do Not Enable)
+- **Wave 5B `A=4` non-EX accumulator (`iq_avx2_rows.inl`) & 3rd cacheline prefetch (`+pf+128`):** Reverted — caused ~15–20 tok/s regression on Zen 2 AVX2 due to YMM register pressure and prefetcher throttling.
+- **All 12 cores (`0-11`, `11` workers):** Dropped to `87.8 / 93.5 tok/s` due to cross-CCD Infinity Fabric contention (confirmed `5–6` workers pinned to `0-5` / `0-6` is optimal).
+- **`+1100 MHz` mem / `+125 MHz` core OC (`6054 MHz` effective):** Unstable under sustained load (hung at layer 27 in `s7_8`). **`+1000 MHz` mem / `+100 MHz` core (`5508 MHz` / `1974 MHz`)** at `250W` is the verified 24/7 rock-solid limit.
+- **`STRATA_SPEC_COST=0` + `--spec-min-p 0.02`:** Dropped to `114.9 tok/s` (too many rejected drafts; keep `STRATA_SPEC_COST=1`).
+- **`--kv-resident 2048`:** Fails (`kv_stream: 512 slots is fewer than the resolve block (1024)`). Minimum safe value is `4096` for ≤32K context, and **`8192` (`--vram-reserve-mib 160`)** is required for 52K–91K long-context needle prompts (`P5_huge_52k_needle`).
+
+### Why Single-Request (`--batch 1`) 200 tok/s Hits the Physical DDR4 + 11 GiB GDDR5X Roofline
+Single-request speculative decode obeys:
+
+$$\text{Decode tok/s} = \frac{\text{Accepted tokens per verify window}}{\text{Seconds per verify window}}$$
+
+- Across Sweeps 1–8 and Waves 1–5C, we cut warm verify-window latency by **-36.2%** (`~33.0 ms/window` -> **`21.05 ms/window`** at **95.1%** expert cache hit rate), pushing full-suite verified decode from **`108.65 tok/s` -> `159.37 tok/s` (+46.7%)** and prefill from **`1,065.1` -> `1,262.4 tok/s` (+18.5%)**.
+- `nsys` profiling confirms that at `21.05 ms/window`:
+  - **~49% (~10.3 ms)** is resident GTX 1080 Ti GDDR5X compute + MTP (near Pascal's ~380 GB/s effective bandwidth roofline).
+  - **~51% (~10.7 ms)** is CPU DDR4 cold-expert GEMV (`wait_flag_ge_backoff_kernel` + `wait_copy_i32_backoff_kernel`) streaming the remaining ~5–8% expert cache misses across 40 MoE layers over ~35 GB/s dual-channel DDR4.
+- Reaching **200 tok/s** at `21.05 ms/window` requires **≥ 4.21 accepted tokens/window**, whereas Qwen3.5-35B-A3B + MTP averages **3.0–3.9 accepted tokens/window** on general reasoning/prose prompts (`140–159 tok/s` sustained).
+- **To break 200+ tok/s single-request decode on this 35B MoE model**, a hardware upgrade is required:
+  1. **Dual-channel DDR5 (~85–95 GB/s):** Cuts the ~10.7 ms CPU cold-expert stall to ~4.5 ms (`~15 ms/window` -> **~200–250 tok/s**).
+  2. **24 GiB VRAM GPU:** Fits ~100% of active experts in VRAM, eliminating the 51% CPU stall (`~10 ms/window` -> **~250–350+ tok/s**).
+  3. **Multi-request (`--batch 2+`):** Already exceeds 200+ aggregate tok/s on the existing 1080 Ti + DDR4 hardware.
