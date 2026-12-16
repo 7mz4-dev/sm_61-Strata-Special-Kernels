@@ -170,6 +170,28 @@ split (cache 6,823 -> 5,122 slots). SSD spill is single-stage only, so a
 layer split cannot spill parked chats to disk. `--spec 8` still beat 4
 and 2 on decode.
 
+### `sm_61` Turbo Optimization Patch (`strata-sm61-turbo-opt.patch`)
+
+An optional, feature-flagged 4th patch (`sm61/patches/strata-sm61-turbo-opt.patch`) adds native Pascal GP102 (`sm_61`) **`__dp4a` (`IDP.4A.S8.S8`)** kernels across both prefill and decode while preserving `sm_60` (P100) compatibility:
+
+- **Prefill (`+29.6%` to `+72.1%`):** Native `sm_61` DP4A dense prefill MMQ (`Q8_0`, `Q4_K`, `Q5_K`, `Q6_K`, `IQ4_NL`, `IQ4_XS`), native `sm_61` INT8 DP4A MoE expert `Q4_K` Down (`TM=2`), direct Hyper-Connection `Q8_0` DP4A MMQ (eliminating `Q8→BF16→F32` scratch + narrow FP32 SGEMMs), per-32-dim INT8 DP4A QSA block scorer (`STRATA_SELECT_SIMT=4`), and 128-bit vectorized GR/prefill glue kernels.
+- **Decode (`+6.3%` to `+18.1%`, up to `108.5 tok/s`):** Native `sm_61` `__dp4a` + `NCM=8` IQ4_XS/IQ4_NL & Q4_K expert kernels, selective `sm_61` `__dp4a` dense GEMVs (`Q4_0` draft head, `Q8_0`, `IQ4_NL`, `IQ4_XS`, `Q5_K`, `Q6_K`), `fused_gr_sm60` `sm_61` DP4A + auto-enable fix, `float4` `cvec` kernel, and wait-flag fusion / `clock64()` backoff / dead PCIe-wait skip.
+- **Build & verification:** **0/73 PTXAS register spills** across all new/modified kernels on CUDA 12.8, **0 CUDA errors**, clean CUDA Graph capture on all verify windows, and **2/2 verbatim needle recall** at 91,487 tokens.
+
+**Measured A/B on GTX 1080 Ti 11 GB (CUDA 12.8, `--spec 6 --batch 2`, greedy `temp=0`, `seed=42`, `cache_prompt=false`):**
+
+| Prompt | Tokens (In→Out) | Prefill Baseline | **Prefill Turbo (Δ)** | Decode Baseline | **Decode Turbo (Δ)** | TTFT Baseline → Turbo |
+|---|---:|---:|---:|---:|---:|---:|
+| Short decode | 99 → 256 | 96.1 tok/s | **124.5 tok/s (+29.6%)** | 72.2 tok/s | **77.6 tok/s (+7.4%)** | 1.03s → **0.80s** |
+| Small code | 1,678 → 256 | 540.2 tok/s | **929.6 tok/s (+72.1%)** | 83.0 tok/s | **88.6 tok/s (+6.7%)** | 3.11s → **1.81s** |
+| Medium (7K) | 7,094 → 256 | 752.2 tok/s | **1,048.7 tok/s (+39.4%)** | 92.0 tok/s | **108.5 tok/s (+17.9%)** | 9.43s → **6.76s** |
+| Large (28K) | 28,427 → 128 | 753.7 tok/s | **1,055.0 tok/s (+40.0%)** | 76.7 tok/s | **90.5 tok/s (+18.1%)** | 37.72s → **26.94s** (-10.8s) |
+| Long needle (91K) | 91,487 → 24 | 747.7 tok/s | **1,041.9 tok/s (+39.3%)** | 60.6 tok/s | **64.4 tok/s (+6.3%)** | 122.35s → **87.81s** (-34.5s) |
+
+- **`--batch 1` single-stream bonus:** Dropping `--batch 2` → `--batch 1` frees **1.43 GiB VRAM** (+896 resident expert cache slots: `3,027 → 3,923`), lifting 91K expert hit rate from `61.2% → 74.1%` and **91K decode from `62.1 → 94.8 tok/s` (+56.5% vs baseline)** while prefill holds at `1,009 tok/s`.
+- **`--spec 0..6` sweep:** Strata's native IQ pack enforces `--spec >= 2`. `--spec 5` and `--spec 6` sit in the optimal window (`108.0–108.5 tok/s` on 7K decode), while `--spec 2/3` lose ~25–30 tok/s.
+- **Quick usage:** Apply `sm61/patches/strata-sm61-turbo-opt.patch` after the base patches and serve with `sm61/run/qwen4-35b-sm61-turbo.json`. Full technical details, PTXAS/SASS audit gates, and Wave 4 plans are in [`sm61/docs/OPTIMIZATION-ROADMAP.md`](sm61/docs/OPTIMIZATION-ROADMAP.md).
+
 ## Get started
 
 You need: Linux, a driver new enough for CUDA 12.8 (570.26 or newer; tested on 580.178.04),
@@ -201,6 +223,7 @@ cd strata-qwen4
 git checkout 781d7d5   # base this port was built on
 git apply ../sm_61-Strata-Special-Kernels/sm61/patches/strata-sm61-port.patch
 git apply ../sm_61-Strata-Special-Kernels/sm61/patches/strata-iqtypes-sm61.patch   # GSQ-RCO IQ types (below)
+git apply ../sm_61-Strata-Special-Kernels/sm61/patches/strata-sm61-turbo-opt.patch # optional: sm_61 DP4A Turbo optimizations
 ```
 
 **3. Build for sm_61 (pick ONE):**

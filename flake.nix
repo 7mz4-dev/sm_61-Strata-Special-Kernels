@@ -27,6 +27,7 @@
           ./sm61/patches/strata-sm61-port.patch
           ./sm61/patches/strata-iqtypes-sm61.patch
           ./sm61/patches/strata-usage-percent-fix.patch
+          ./sm61/patches/strata-sm61-turbo-opt.patch
         ];
 
         nativeBuildInputs = [
