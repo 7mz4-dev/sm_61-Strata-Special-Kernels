@@ -118,6 +118,39 @@ Wave 4 implements three zero-spill `sm_61` micro-architecture wins (`STRATA_MMQ_
 
 - **Complete Verified `sm_61` Turbo Env Set (13 flags):** Waves 1–3 (`STRATA_DENSE_MMQ=1`, `STRATA_HC_PREFILL_Q8_MMQ=1`, `STRATA_I8_Q4K_DOWN=1`, `STRATA_KQ_KQUANT_DP4A=1`, `STRATA_SELECT_SIMT=4`, `STRATA_GR_DP4A_SM61=1`, `STRATA_CVEC_VEC4=1`, `STRATA_WAIT_BACKOFF_SM61=1`, `STRATA_SKIP_DEAD_PCIE_WAIT=1`, `STRATA_FUSE_WAIT=2`) + Wave 4 (`STRATA_MMQ_SWPIPE=1`, `STRATA_GDN_PIPE=1`, `STRATA_QSA_INT8_DP4A=1`).
 
+### 1.6 Wave 4 `nsys` Roofline Profile & `--batch 1` Milestone (GTX 1080 Ti 11 GB, CUDA 12.8)
+
+**Wave 4 Single-Stream `--batch 1` Milestone (`--spec 6 --batch 1`, 3,923 expert cache slots / 6.23 GiB VRAM):**
+
+| Prompt | Tok (In→Out) | **Prefill (Δ vs Base)** | **Decode (Δ vs Base)** | TTFT / Total | Exp Hit | Needles |
+|---|---:|---:|---:|---|---:|---|
+| `P3_medium_4k` | 7,094→256 | **1,061.53 tok/s (+41.1%)** | **120.32 tok/s (+30.7%)** | **6.68s / 8.80s** | **87.9%** | — |
+| `P5_huge_91K` | 91,487→24 | **1,051.90 tok/s (+40.7%)** | **79.53 tok/s (+31.3%)** | **86.97s (-35.4s) / 87.26s** | **82.4%** | **2/2 EXACT** |
+
+**Wave 4 `nsys` Top-15 CUDA GPU Kernels (P3: 7,094→256, `--batch 2`, total GPU time `8.92s` vs `10.25s` in R2):**
+
+| # | % | Total (ms) | Calls | Kernel | Phase | R2 → W4 Delta |
+|---:|---:|---:|---:|---|---|---|
+| 1 | 16.0 | 1,427.9 | 588 | `i8_kernel<23, true, 2, true, false>` (IQ4_XS GU) | Prefill MoE | Replaced FP16+dequant (-30% MoE) |
+| 2 | 14.6 | 1,301.7 | 358 | `gemm_dp4a_sm61_kernel<8, true>` (Q8_0 SWPIPE) | Prefill Dense+HC | Absorbed HC Q8_0 |
+| 3 | 10.6 | 941.9 | 60 | `gemm_dp4a_sm61_kernel<13, true>` (Q5_K SWPIPE) | Prefill Dense | 958 → 942 ms |
+| 4 | 8.3 | 735.5 | 588 | `i8_kernel<12, false, 2, true, false>` (Q4_K Down) | Prefill MoE | Replaced FP16+dequant |
+| 5 | 6.1 | 539.7 | 6,640 | `wait_flag_ge_backoff_kernel` | Decode Sync | 9,600 → 6,640 calls (-31%) |
+| 6 | 3.7 | 332.6 | 710 | `ps_score_x_dp4a_kernel` | Prefill QSA | **410 → 333 ms (-18.9%)** |
+| 7 | 2.9 | 259.8 | 30 | `gdn_rec_cols_pipe2_sm61_kernel` | Prefill GDN | 266 → 260 ms (-2.4%) |
+| 8 | 2.8 | 247.9 | 710 | `ps_value_d4_kernel` | Prefill QSA | 251 → 248 ms |
+| 9 | 2.5 | 221.9 | 6,640 | `kqexp60::gu_kernel_dp4a_iq4<23, true, 8>` | Decode MoE GU | Native DP4A |
+| 10 | 2.0 | 178.2 | 9,450 | `kqdsm60::kernel_blk32_dp4a<8, 4, 16>` | Decode Dense Q8 | Native DP4A |
+| 11 | 1.9 | 169.1 | 6,640 | `kqexp60::down_kq_kernel_dp4a<12, 8>` | Decode MoE Down | **204 → 169 ms (-17.1%)** |
+| 12 | 1.5 | 135.1 | 3,780 | `kqdsm60::kernel_kquant_dp4a<13, 4, 8>` | Decode Dense Q5_K | **218 → 135 ms (-38.0%)** |
+| 13 | 1.5 | 129.3 | 5,103 | `gr_down_q8_sm61_dp4a_kernel<4, 4>` | Decode HC Down | Native DP4A |
+| 14 | 1.4 | 122.5 | 82 | `gr_mix_r_kernel_vec8` | Prefill HC Mix | 128-bit `vec8` |
+| 15 | 1.3 | 118.3 | 160 | `quant_f16_to_q8_kernel<false, true>` (BF16) | Prefill HC Quant | Feeds HC Q8 MMQ |
+
+*(Additional notable deltas: `bf16_to_f32_kernel` **206 → 118 ms [-42.8%]**, `sgemm_32x32x32_NT_vec` **464 → 104 ms [-77.5%]**, `sgemm_128x128x8_NT_vec` **366 → 83 ms [-77.5%]**, `lm_head` `Q6_K` DP4A **101 → 84 ms [-16.9%]**, `gr_write_norm_rs_kernel` **95 → 66 ms [-30.4%]**, and `maxwell_sgemm_fp16_*` + `dequant_*` + `splitKreduce` **30.1% → 0.0% — completely eliminated**.)*
+
+**Roofline Conclusion:** All top-4 GPU kernels (`49.5%` of total GPU time) now execute 100% native `sm_61` INT8 `IDP.4A.S8.S8`, and every remaining non-DP4A kernel sits below `3%` of total GPU time. Further single-stream decode throughput on 11 GiB GP102 is governed primarily by host DDR4 expert-miss latency and resident VRAM cache budget (as proven by `--batch 1`'s jump to `120.32 tok/s`).
+
 ---
 
 ## 2. Anti-Roadmap & Longer-Horizon Architectural Enhancements

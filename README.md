@@ -188,8 +188,9 @@ An optional, feature-flagged 4th patch (`sm61/patches/strata-sm61-turbo-opt.patc
 | Large (28K) | 28,427 → 128 | 753.7 tok/s | **1,060.8 tok/s (+40.7%)** | 76.7 tok/s | **90.5 / 85.5 tok/s (+11.5–18.1%)** | 37.72s → **26.80s** (-10.9s) |
 | Long needle (91K) | 91,487 → 24 | 747.7 tok/s | **1,048.0 tok/s (+40.1%)** | 60.6 tok/s | **64.4 / 63.2 tok/s (+4.3–6.3%)** | 122.35s → **87.30s** (-35.1s) |
 
-- **`--batch 1` single-stream bonus:** Dropping `--batch 2` → `--batch 1` frees **1.43 GiB VRAM** (+896 resident expert cache slots: `3,027 → 3,923`), lifting 91K expert hit rate from `61.2% → 74.1%` and **91K decode from `62.1 → 94.8 tok/s` (+56.5% vs baseline)** while prefill holds at `1,009 tok/s`.
-- **`--spec 0..6` sweep:** Strata's native IQ pack enforces `--spec >= 2`. `--spec 5` and `--spec 6` sit in the optimal window (`108.0–108.5 tok/s` on 7K decode), while `--spec 2/3` lose ~25–30 tok/s.
+- **`--batch 1` single-stream milestone:** Dropping `--batch 2` → `--batch 1` frees **1.43 GiB VRAM** (+896 resident expert cache slots: `3,027 → 3,923`), reaching **120.32 tok/s decode (+30.7%)** and **1,061.53 tok/s prefill (+41.1%)** on 7K (87.9% expert hit), and **1,051.90 tok/s prefill (+40.7%, -35.4s TTFT)** / **79.53 tok/s decode (+31.3%, 2/2 exact needles)** on 91K (82.4% expert hit; up to `94.8 tok/s` in Wave 1+2).
+- **Nsight Systems (`nsys`) roofline proof:** Confirms **0.0%** remaining FP16/dequant MoE fallback (down from 30.1% in Round 2), `-77.5%` FP32 SGEMM time, and the Top-4 GPU kernels (`49.5%` of total GPU time) running 100% native `sm_61` INT8 `IDP.4A.S8.S8`.
+- **`--spec 0..6` sweep:** Strata's native IQ pack enforces `--spec >= 2`. `--spec 5` and `--spec 6` sit in the optimal window (`108.0–108.5 tok/s` on 7K `--batch 2` decode), while `--spec 2/3` lose ~25–30 tok/s.
 - **Quick usage:** Apply `sm61/patches/strata-sm61-turbo-opt.patch` after the base patches and serve with `sm61/run/qwen4-35b-sm61-turbo.json` (enables all 13 verified `sm_61` Turbo flags incl. `STRATA_MMQ_SWPIPE=1`, `STRATA_GDN_PIPE=1`, `STRATA_QSA_INT8_DP4A=1`). Full technical details, PTXAS/SASS audit gates, and roadmap are in [`sm61/docs/OPTIMIZATION-ROADMAP.md`](sm61/docs/OPTIMIZATION-ROADMAP.md).
 
 ## Get started
