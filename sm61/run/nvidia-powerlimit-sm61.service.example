@@ -1,0 +1,17 @@
+# Install: sudo cp nvidia-oc-sm61.py /usr/local/bin/ && sudo chmod +x /usr/local/bin/nvidia-oc-sm61.py
+#          sudo cp nvidia-powerlimit-sm61.service.example /etc/systemd/system/nvidia-powerlimit-sm61.service
+#          sudo systemctl daemon-reload && sudo systemctl enable --now nvidia-powerlimit-sm61.service
+[Unit]
+Description=GTX 1080 Ti (sm_61): stock 175 W cap + full 5508 MHz GDDR5X + core V/F offset
+After=nvidia-persistenced.service
+Wants=nvidia-persistenced.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/bin/nvidia-smi -pm 1
+ExecStart=/usr/bin/nvidia-smi -pl 175
+ExecStart=/usr/local/bin/nvidia-oc-sm61.py --gpu 0 --mem-offset 1000 --core-offset 100
+
+[Install]
+WantedBy=multi-user.target

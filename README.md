@@ -193,6 +193,24 @@ An optional, feature-flagged 4th patch (`sm61/patches/strata-sm61-turbo-opt.patc
 - **`--spec 0..6` sweep:** Strata's native IQ pack enforces `--spec >= 2`. `--spec 5` and `--spec 6` sit in the optimal window (`108.0–108.5 tok/s` on 7K `--batch 2` decode), while `--spec 2/3` lose ~25–30 tok/s.
 - **Quick usage:** Apply `sm61/patches/strata-sm61-turbo-opt.patch` after the base patches and serve with `sm61/run/qwen4-35b-sm61-turbo.json` (enables all 13 verified `sm_61` Turbo flags incl. `STRATA_MMQ_SWPIPE=1`, `STRATA_GDN_PIPE=1`, `STRATA_QSA_INT8_DP4A=1`). Full technical details, PTXAS/SASS audit gates, and roadmap are in [`sm61/docs/OPTIMIZATION-ROADMAP.md`](sm61/docs/OPTIMIZATION-ROADMAP.md).
 
+### Native Hardware Roofline Reached (DDR4-3200 + 11 GiB GDDR5X)
+
+Single-request (`--batch 1`) Qwen4-35B-A3B IQ4_XS + MTP on a GTX 1080 Ti (11 GiB) + Ryzen 9 3900X (single-CCD `CPUAffinity=0-6`, 6 workers) + dual-channel DDR4-3200 has reached the native hardware bandwidth ceiling.
+
+- **Verified metrics (250 W / +1000 MHz mem / +100 MHz core):** up to **159.37 tok/s decode (+46.7%)** and **1,259.2 tok/s prefill** (peak 1,262.4 tok/s); lowest verify window **21.05 ms (-36.2%)** at a **95.1%** resident expert cache hit rate (3,355 slots).
+- **`nsys` roofline breakdown:** ~49% (~10.3 ms) Pascal GDDR5X compute + MTP, ~51% (~10.7 ms) CPU DDR4 cold-expert GEMV (~40 GB/s dual-channel DDR4 ceiling).
+- **Why NVML shows 100% GPU utilization at only ~85-100 W:** 1-block spin-wait polling kernels (`wait_flag_ge_backoff_kernel`) keep the GPU "active" while it waits on DDR4.
+- **Scaling further** at IQ4_XS quality needs more hardware bandwidth/VRAM (DDR5 ~85-95 GB/s -> ~200-250 tok/s; >=24 GiB VRAM -> ~250-350+ tok/s) or multi-request batching (`--parallel 2+`).
+
+Details: [`sm61/docs/GOAL200-DECODE-FINDINGS.md`](sm61/docs/GOAL200-DECODE-FINDINGS.md); reproduce with [`sm61/bench/run_5prompt_bench.py`](sm61/bench/run_5prompt_bench.py).
+
+### Zero-Extra-Power Boot Tuning (175 W Cap + +1000 MHz Mem / +100 MHz Core)
+
+Keeping the stock 175 W power limit while applying a **+1000 MHz NVML memory offset** (restores the stock 5508 MHz GDDR5X from the CUDA P2 5005 MHz throttle) and a **+100 MHz core offset** (GPU Boost 3.0 V/F curve efficiency shift) adds **~+8-10 tok/s decode and ~+10% prefill at 0 W extra peak power** (~84-99 W decode draw, 55-57 C).
+
+- [`sm61/run/nvidia-oc-sm61.py`](sm61/run/nvidia-oc-sm61.py): headless NVML (ctypes) offset tool, no X11/`nvidia-settings`; verifies the applied offsets and exits non-zero on error.
+- [`sm61/run/nvidia-powerlimit-sm61.service.example`](sm61/run/nvidia-powerlimit-sm61.service.example): systemd oneshot (`nvidia-smi -pm 1`, `-pl 175`, then the script) so the tuning persists across reboots.
+
 ## Get started
 
 You need: Linux, a driver new enough for CUDA 12.8 (570.26 or newer; tested on 580.178.04),
