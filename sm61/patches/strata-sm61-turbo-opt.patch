@@ -2084,10 +2084,184 @@ index 1dc2739de..23ced52e2 100644
 +
  }  // namespace kqsm60
 diff --git a/engine/src/kernels/cuda/qsa_pattn.cu b/engine/src/kernels/cuda/qsa_pattn.cu
-index d8556e18e..3cf10581a 100644
+index d8556e18e..5f14d1f93 100644
 --- a/engine/src/kernels/cuda/qsa_pattn.cu
 +++ b/engine/src/kernels/cuda/qsa_pattn.cu
-@@ -336,8 +336,17 @@ __global__ void __launch_bounds__(64) ps_value_d4_kernel(QsaAttnPools p, const i
+@@ -268,6 +268,173 @@ __global__ void __launch_bounds__(THREADS, 2) ps_score_x_kernel(const float* __r
+     }
+ }
+ 
++// ps_score_x_dp4a_kernel (sm_61 opt-in via STRATA_QSA_INT8_DP4A=1):
++// Quantizes each lane's 8 contiguous Q elements per head to int8 + 1 float scale (per-8-elem granularity,
++// 0 shuffles, cuts Q registers from 64 -> 24 for G=8), then dots directly against staged int8 K via __dp4a.
++// Fits <= 80 regs, 0 spills, 3 CTAs/SM on GP102 (19.5 KB * 3 = 58.5 KB <= 96 KB smem/SM).
++__device__ __forceinline__ int qsa_dp4a_s8(uint32_t a, uint32_t b, int c) {
++#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 610
++    return __dp4a(int(a), int(b), c);
++#else
++    const int8_t a0 = int8_t(a & 0xFFu), a1 = int8_t((a >> 8) & 0xFFu),
++                 a2 = int8_t((a >> 16) & 0xFFu), a3 = int8_t(a >> 24);
++    const int8_t b0 = int8_t(b & 0xFFu), b1 = int8_t((b >> 8) & 0xFFu),
++                 b2 = int8_t((b >> 16) & 0xFFu), b3 = int8_t(b >> 24);
++    return c + int(a0) * int(b0) + int(a1) * int(b1) + int(a2) * int(b2) + int(a3) * int(b3);
++#endif
++}
++
++__device__ __forceinline__ uint32_t qsa_quant4_s8(float4 v, float inv) {
++    auto q1 = [inv](float x) -> uint32_t {
++        int q = __float2int_rn(x * inv);
++        if (q > 127) q = 127;
++        if (q < -127) q = -127;
++        return uint32_t(uint8_t(int8_t(q)));
++    };
++    return q1(v.x) | (q1(v.y) << 8) | (q1(v.z) << 16) | (q1(v.w) << 24);
++}
++
++__device__ __forceinline__ void load_q_perm_dp4a(const float* __restrict__ qh, int lane,
++                                                 uint2 (&q_i8)[G], float (&q_sc)[G]) {
++#pragma unroll
++    for (int i = 0; i < G; ++i) {
++        const float4* p4 = reinterpret_cast<const float4*>(qh + (size_t) px_head(i, lane) * HD + lane * 8);
++        const float4 a = __ldg(p4);
++        const float4 b = __ldg(p4 + 1);
++        const float ama = fmaxf(fmaxf(fabsf(a.x), fabsf(a.y)), fmaxf(fabsf(a.z), fabsf(a.w)));
++        const float amb = fmaxf(fmaxf(fabsf(b.x), fabsf(b.y)), fmaxf(fabsf(b.z), fabsf(b.w)));
++        const float am = fmaxf(ama, amb);
++        const float sc = am > 0.0f ? (am / 127.0f) : 0.0f;
++        const float inv = am > 0.0f ? (127.0f / am) : 0.0f;
++        q_i8[i] = make_uint2(qsa_quant4_s8(a, inv), qsa_quant4_s8(b, inv));
++        q_sc[i] = sc;
++    }
++}
++
++__device__ __forceinline__ void score_chunk_x_dp4a(const uint2 (&q_i8)[G], const float (&q_sc)[G],
++                                                   const int8_t (*sk)[HD], const float (*sks)[NSC],
++                                                   const long long* srow, float (*sp)[CHUNK],
++                                                   int n_here, float scale, int warp, int lane) {
++    const bool h16 = (lane & 16) != 0, h2 = (lane & 2) != 0, even = (lane & 1) == 0;
++    const int hb = 6 * ((lane >> 3) & 1) + 3 * ((lane >> 2) & 1);
++    const int h0 = (G == 8) ? ((lane >> 1) & 7) : (hb + (h2 ? 2 : 0));
++    const int h1 = hb + 1;
++    const int g_idx = lane >> 3;
++#pragma unroll 1
++    for (int i = 0; i < CHUNK / WARPS; i += 2) {
++        const int ca = warp + WARPS * i, cb = warp + WARPS * (i + 1);
++        const bool va = ca < n_here && srow[ca] >= 0, vb = cb < n_here && srow[cb] >= 0;
++        if (!va && !vb) {
++            if (lane < G) { sp[lane][ca] = -FLT_MAX; sp[lane][cb] = -FLT_MAX; }
++            continue;
++        }
++        const int c1 = h16 ? cb : ca, c2 = h16 ? ca : cb;
++        float r[G];
++        {
++            const uint2 k2 = *reinterpret_cast<const uint2*>(sk[c2] + lane * 8);
++            const float ks2 = sks[c2][g_idx];
++            float p2[G];
++#pragma unroll
++            for (int s = 0; s < G; ++s) {
++                const int d2 = qsa_dp4a_s8(k2.x, q_i8[s].x, qsa_dp4a_s8(k2.y, q_i8[s].y, 0));
++                p2[s] = (ks2 * q_sc[s]) * float(d2);
++            }
++            const uint2 k1 = *reinterpret_cast<const uint2*>(sk[c1] + lane * 8);
++            const float ks1 = sks[c1][g_idx];
++#pragma unroll
++            for (int s = 0; s < G; ++s) {
++                const int d1 = qsa_dp4a_s8(k1.x, q_i8[s].x, qsa_dp4a_s8(k1.y, q_i8[s].y, 0));
++                r[s] = fmaf(ks1 * q_sc[s], float(d1), __shfl_xor_sync(0xffffffffu, p2[s], 16));
++            }
++        }
++        const bool vmine = h16 ? vb : va;
++        if constexpr (G == 8) {
++            float r4[4];
++#pragma unroll
++            for (int s = 0; s < 4; ++s) r4[s] = r[s] + __shfl_xor_sync(0xffffffffu, r[s + 4], 8);
++            float r2[2];
++#pragma unroll
++            for (int s = 0; s < 2; ++s) r2[s] = r4[s] + __shfl_xor_sync(0xffffffffu, r4[s + 2], 4);
++            const float r1 = r2[0] + __shfl_xor_sync(0xffffffffu, r2[1], 2);
++            const float o0 = r1 + __shfl_xor_sync(0xffffffffu, r1, 1);
++            if (even && vmine) sp[h0][c1] = o0 * scale;
++        } else {
++            float r6[6];
++#pragma unroll
++            for (int s = 0; s < 6; ++s) r6[s] = r[s] + __shfl_xor_sync(0xffffffffu, r[s + 6], 8);
++            float r3[3];
++#pragma unroll
++            for (int s = 0; s < 3; ++s) r3[s] = r6[s] + __shfl_xor_sync(0xffffffffu, r6[s + 3], 4);
++            const float x0 = (h2 ? r3[2] : r3[0]) + __shfl_xor_sync(0xffffffffu, h2 ? r3[0] : r3[2], 2);
++            const float x1 = r3[1] + __shfl_xor_sync(0xffffffffu, r3[1], 2);
++            const float o0 = x0 + __shfl_xor_sync(0xffffffffu, x0, 1);
++            const float o1 = x1 + __shfl_xor_sync(0xffffffffu, x1, 1);
++            if (even && vmine) {
++                sp[h0][c1] = o0 * scale;
++                if (!h2) sp[h1][c1] = o1 * scale;
++            }
++        }
++        if (lane < G) {
++            if (!va) sp[lane][ca] = -FLT_MAX;
++            if (!vb) sp[lane][cb] = -FLT_MAX;
++        }
++    }
++}
++
++#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 610
++#define STRATA_QSA_DP4A_MIN_BLKS 3
++#else
++#define STRATA_QSA_DP4A_MIN_BLKS 2
++#endif
++__global__ void __launch_bounds__(THREADS, STRATA_QSA_DP4A_MIN_BLKS)
++ps_score_x_dp4a_kernel(const float* __restrict__ q, QsaAttnPools p,
++                       const int32_t* __restrict__ ids,
++                       const int32_t* __restrict__ step, int n_kv_heads,
++                       int page_size, float scale, float* __restrict__ blocks,
++                       int n_chunks, int cap) {
++    q += (size_t) blockIdx.z * (size_t) (n_kv_heads * G) * HD;
++    ids += (size_t) blockIdx.z * (size_t) cap;
++    step += (size_t) blockIdx.z * kStepCount;
++    const int chunk = blockIdx.x, kvh = blockIdx.y;
++    float* const blk = blocks + (((size_t) blockIdx.z * n_kv_heads + kvh) * n_chunks + chunk) * PS_BLK;
++    __shared__ __align__(16) int8_t sk[CHUNK][HD];
++    __shared__ __align__(16) float sks[CHUNK][NSC];
++    __shared__ float sp[G][CHUNK];
++    __shared__ long long srow[CHUNK];
++    const int n_ids = __ldg(step + kStepWidth);
++    const int t = threadIdx.x, lane = t & 31, warp = t >> 5;
++    const int c0 = chunk * CHUNK;
++    const int n_here = min(CHUNK, n_ids - c0);
++    if (n_here <= 0) {
++        if (t < G) { blk[G * CHUNK + 2 * CHUNK + t] = -FLT_MAX; blk[G * CHUNK + 2 * CHUNK + G + t] = 0.0f; }
++        return;
++    }
++    if (t < CHUNK) {
++        const long long r = cell_row(p, ids, c0, t, n_here, n_kv_heads, kvh, page_size);
++        srow[t] = r;
++        reinterpret_cast<long long*>(blk + G * CHUNK)[t] = r;
++    }
++    uint2 q_i8[G];
++    float q_sc[G];
++    load_q_perm_dp4a(q + (size_t) (kvh * G) * HD, lane, q_i8, q_sc);
++    __syncthreads();
++    stage_rows(p.k_q, p.k_scale, srow, n_here, t, sk, sks);
++    __syncthreads();
++    score_chunk_x_dp4a(q_i8, q_sc, sk, sks, srow, sp, n_here, scale, warp, lane);
++    __syncthreads();
++    for (int h = warp; h < G; h += WARPS) {
++        const float a = sp[h][lane], b = sp[h][lane + 32];
++        const float m = warp_max_x(fmaxf(a, b));
++        const float ea = (lane < n_here && srow[lane] >= 0) ? __expf(a - m) : 0.0f;
++        const float eb = (lane + 32 < n_here && srow[lane + 32] >= 0) ? __expf(b - m) : 0.0f;
++        blk[h * CHUNK + lane] = ea;
++        blk[h * CHUNK + lane + 32] = eb;
++        const float l = warp_sum_x(ea + eb);
++        if (lane == 0) { blk[G * CHUNK + 2 * CHUNK + h] = m; blk[G * CHUNK + 2 * CHUNK + G + h] = l; }
++    }
++}
++#undef STRATA_QSA_DP4A_MIN_BLKS
++
+ // ps_value_d4_kernel: the value kernel with four dims a thread (64 threads, one CTA per (KV head, query)): a cell's four
+ // codes are one 32-bit load (a warp reads 128 contiguous bytes), its 12 weights three broadcast float4 reads for 48
+ // fmaf.  V loads run four cells ahead.  Per (dim, head) the fold and the merge are ps_value_kernel's.
+@@ -336,8 +503,17 @@ __global__ void __launch_bounds__(64) ps_value_d4_kernel(QsaAttnPools p, const i
              const float v0 = (float) (int8_t) (codes & 0xFF) * sc, v1 = (float) (int8_t) ((codes >> 8) & 0xFF) * sc;
              const float v2 = (float) (int8_t) ((codes >> 16) & 0xFF) * sc, v3 = (float) (int8_t) (codes >> 24) * sc;
              float ww[G];
@@ -2106,6 +2280,57 @@ index d8556e18e..3cf10581a 100644
  #pragma unroll
              for (int h = 0; h < G; ++h) {
                  a[0][h] = fmaf(ww[h], v0, a[0][h]);
+@@ -415,6 +591,34 @@ bool sm6x_device() {
+     return cc[dev] == 6;
+ }
+ 
++bool sm61_device() {
++    static int cc[64] = {};
++    int dev = 0;
++    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) { cudaGetLastError(); return false; }
++    if (cc[dev] == 0) {
++        int maj = 0, mnr = 0;
++        if (cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess ||
++            cudaDeviceGetAttribute(&mnr, cudaDevAttrComputeCapabilityMinor, dev) != cudaSuccess) {
++            cudaGetLastError();
++            return false;
++        }
++        cc[dev] = maj * 10 + mnr;
++    }
++    return cc[dev] == 61;
++}
++
++bool qsa_int8_dp4a_on() {
++    static const bool on = [] {
++        const char* v = std::getenv("STRATA_QSA_INT8_DP4A");
++        const bool yes = v != nullptr && v[0] == '1' && v[1] == '\0';
++        if (yes && sm61_device()) {
++            std::fprintf(stderr, "strata pattn: sm_61 3-CTA INT8 DP4A score kernel active (STRATA_QSA_INT8_DP4A=1)\n");
++        }
++        return yes;
++    }();
++    return on && sm61_device();
++}
++
+ }  // namespace
+ 
+ bool qsa_pattn_batch(const float* q, const QsaAttnPools& pools, const int32_t* ids, const int32_t* steps, int64_t cap,
+@@ -448,8 +652,13 @@ bool qsa_pattn_batch_any_arch(const float* q, const QsaAttnPools& pools, const i
+         const float* qb = q + (size_t) t0 * s.n_head * HD;
+         const int32_t* ib = ids + (size_t) t0 * cap;
+         const int32_t* sb = steps + (size_t) t0 * kStepCount;
+-        ps_score_x_kernel<1><<<g1, THREADS, 0, st>>>(qb, pools, ib, sb, (int) s.n_head_kv, (int) s.page_size, scale,
+-                                                     scratch, n_chunks, (int) cap);
++        if (qsa_int8_dp4a_on()) {
++            ps_score_x_dp4a_kernel<<<g1, THREADS, 0, st>>>(qb, pools, ib, sb, (int) s.n_head_kv, (int) s.page_size, scale,
++                                                           scratch, n_chunks, (int) cap);
++        } else {
++            ps_score_x_kernel<1><<<g1, THREADS, 0, st>>>(qb, pools, ib, sb, (int) s.n_head_kv, (int) s.page_size, scale,
++                                                         scratch, n_chunks, (int) cap);
++        }
+         ps_value_d4_kernel<<<g2, 64, 0, st>>>(pools, sb, scratch, (int) s.n_head_kv, n_chunks,
+                                               attn + (size_t) t0 * s.n_head * HD);
+     }
 diff --git a/engine/src/kernels/cuda/qsa_select.cu b/engine/src/kernels/cuda/qsa_select.cu
 index 7610dc3d3..837ca9746 100644
 --- a/engine/src/kernels/cuda/qsa_select.cu
@@ -2495,10 +2720,18 @@ index 427bc4412..930f0fbf0 100644
 +
  }  // namespace strata::prefill
 diff --git a/engine/src/prefill/kernels.cu b/engine/src/prefill/kernels.cu
-index aacb8b06a..f883732b3 100644
+index aacb8b06a..238a84615 100644
 --- a/engine/src/prefill/kernels.cu
 +++ b/engine/src/prefill/kernels.cu
-@@ -180,6 +180,64 @@ __global__ void gr_mix_r_kernel(const float* __restrict__ R, const float* __rest
+@@ -15,6 +15,7 @@
+ #include <algorithm>
+ 
+ #include <algorithm>
++#include <atomic>
+ #include <cfloat>
+ #include <cmath>
+ #include <cstdio>
+@@ -180,6 +181,64 @@ __global__ void gr_mix_r_kernel(const float* __restrict__ R, const float* __rest
      }
      if (mixed_h) mixed_h[i] = hf(s);
  }
@@ -2563,7 +2796,7 @@ index aacb8b06a..f883732b3 100644
  // F-2: gr_write_kernel for one row (t, c), then gr_norm_rs_kernel's reduction over it with the next half's norm
  // weights - the same thread-to-element mapping (256 threads, stride 256) and block_sum, so rs and the BF16 image are
  // the same bits, and R is not read back
-@@ -198,6 +256,63 @@ __global__ void __launch_bounds__(256) gr_write_norm_rs_kernel(float* __restrict
+@@ -198,6 +257,63 @@ __global__ void __launch_bounds__(256) gr_write_norm_rs_kernel(float* __restrict
      float* r = R + row * N;
      const int64_t xo = t * ldx + (int64_t) c * N;
      const float sc = 2.0f * sigm(inj[t * inj_ld + c] / (float) HC);
@@ -2627,7 +2860,87 @@ index aacb8b06a..f883732b3 100644
      if constexpr ((N & 3) == 0) {
          if ((((uintptr_t) r | (uintptr_t) (bo + t * N) | (uintptr_t) (w + c * N)) & 15u) == 0 &&
              (((uintptr_t) (xn16 + xo)) & 7u) == 0 && (xn16_lo == nullptr || (((uintptr_t) (xn16_lo + xo)) & 7u) == 0)) {
-@@ -2585,6 +2700,13 @@ __global__ void split_q_kernel(const float* __restrict__ qf, float* __restrict__
+@@ -757,6 +873,79 @@ __global__ void __launch_bounds__(CB * RG) gdn_rec_cols_pipe_kernel(float* __res
+ #pragma unroll
+     for (int r = 0; r < RPG; ++r) base[r * rs] = s[r];
+ }
++// W4-B (STRATA_GDN_PIPE=1, opt-in): Double-buffered sk[2][S], sq[2][S] and separate red_kv/red_o cut
++// per-token barriers from 5 to 2 (-60% sync overhead) while keeping bit-exact recurrence arithmetic/order
++// and hoisting rsqrtf((float) S). sm_61 uses __launch_bounds__(128, 4) (4 CTAs/SM, 0 spills).
++#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 610
++#define STRATA_GDN_PIPE2_BOUNDS __launch_bounds__(CB * RG, 4)
++#else
++#define STRATA_GDN_PIPE2_BOUNDS __launch_bounds__(CB * RG)
++#endif
++__global__ void STRATA_GDN_PIPE2_BOUNDS gdn_rec_cols_pipe2_sm61_kernel(float* __restrict__ state,
++                                                                       const float* __restrict__ h,
++                                                                       const float* __restrict__ gate,
++                                                                       const float* __restrict__ beta,
++                                                                       float* __restrict__ oc_out, int64_t T) {
++    constexpr int NT = CB * RG, LPT = S / NT;
++    __shared__ float sk[2][S], sq[2][S], red_kv[RG][CB], red_o[RG][CB];
++    const int head = blockIdx.x / NCB, cb = blockIdx.x % NCB;
++    const int c = threadIdx.x, rg = threadIdx.y, tid = rg * CB + c, col = cb * CB + c;
++    const int qh = head % HK;
++    const float inv_sqrt_s = rsqrtf((float) S);
++    float s[RPG];
++    float* base = state + ((size_t) (rg * RPG) * HV + head) * S + col;
++    const size_t rs = (size_t) HV * S;
++#pragma unroll
++    for (int r = 0; r < RPG; ++r) s[r] = base[r * rs];
++    if (T <= 0) return;
++
++    float nq[LPT], nk[LPT], nv = 0.0f, ng = 0.0f, nb = 0.0f;
++    auto fetch = [&](int64_t t) {
++        const float* ht = h + t * C;
++#pragma unroll
++        for (int u = 0; u < LPT; ++u) {
++            nq[u] = __ldg(ht + qh * S + tid + u * NT);
++            nk[u] = __ldg(ht + HK * S + qh * S + tid + u * NT);
++        }
++        nv = __ldg(ht + 2 * HK * S + head * S + col);
++        ng = __ldg(gate + t * HV + head);
++        nb = __ldg(beta + t * HV + head);
++    };
++    fetch(0);
++#pragma unroll
++    for (int u = 0; u < LPT; ++u) { sq[0][tid + u * NT] = nq[u]; sk[0][tid + u * NT] = nk[u]; }
++    __syncthreads();
++
++    for (int64_t t = 0; t < T; ++t) {
++        const int b = (int) (t & 1), nb_buf = b ^ 1;
++        const float cv = nv, cg = ng, cbt = nb;
++        if (t + 1 < T) fetch(t + 1);
++        const float g = __expf(cg);
++        float kv = 0.0f;
++#pragma unroll
++        for (int r = 0; r < RPG; ++r) kv = fmaf(s[r], sk[b][rg * RPG + r], kv);
++        red_kv[rg][c] = kv;
++        __syncthreads();
++        if (t + 1 < T) {
++#pragma unroll
++            for (int u = 0; u < LPT; ++u) { sq[nb_buf][tid + u * NT] = nq[u]; sk[nb_buf][tid + u * NT] = nk[u]; }
++        }
++        const float kv_col = red_kv[0][c] + red_kv[1][c] + red_kv[2][c] + red_kv[3][c];
++        const float delta = (cv - g * kv_col) * cbt;
++        float o = 0.0f;
++#pragma unroll
++        for (int r = 0; r < RPG; ++r) {
++            s[r] = fmaf(g, s[r], sk[b][rg * RPG + r] * delta);
++            o = fmaf(s[r], sq[b][rg * RPG + r], o);
++        }
++        red_o[rg][c] = o;
++        __syncthreads();
++        if (rg == 0) oc_out[t * HV * S + head * S + col] = (red_o[0][c] + red_o[1][c] + red_o[2][c] + red_o[3][c]) * inv_sqrt_s;
++    }
++#pragma unroll
++    for (int r = 0; r < RPG; ++r) base[r * rs] = s[r];
++}
++#undef STRATA_GDN_PIPE2_BOUNDS
+ // v100/gdn-chunk: gdn_rec_cols_pipe_kernel with the two 32-deep FMA chains (k^T W and q^T W) split into 4
+ // accumulators each.  The chain is the recurrence's per-token floor (a 32-step dependent FFMA chain is ~128
+ // cycles before the barriers); the split keeps the load pattern, the barriers and the (S, h_v, S) state
+@@ -2585,6 +2774,13 @@ __global__ void split_q_kernel(const float* __restrict__ qf, float* __restrict__
      if (i >= n) return;
      q[i] = qf[CompiledQsaQueryRows::query_offset(i)];
  }
@@ -2641,7 +2954,7 @@ index aacb8b06a..f883732b3 100644
  __global__ void gate_attn_kernel(const float* __restrict__ a, const float* __restrict__ qf, uint16_t* __restrict__ o16,
                                   int64_t n, int64_t ld16) {
      const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
-@@ -2592,6 +2714,22 @@ __global__ void gate_attn_kernel(const float* __restrict__ a, const float* __res
+@@ -2592,6 +2788,22 @@ __global__ void gate_attn_kernel(const float* __restrict__ a, const float* __res
      const float gate = qf[CompiledQsaQueryRows::query_offset(i) + CompiledQsaQueryRows::head_dim];
      o16[CompiledQsaQueryRows::output_offset(i, ld16)] = hf(a[i] * (1.0f / (1.0f + expf(-gate))));
  }
@@ -2664,7 +2977,7 @@ index aacb8b06a..f883732b3 100644
  
  // one block per (token, kv head, 64-value group); 64 threads. KV streaming: the pool page only if the block is
  // resident (table >= 0), and the host copy and the prompt path's staging pool (both identity layout) when given.
-@@ -2978,6 +3116,18 @@ void gr_norm_rs(const float* R, const float* w_norm, float eps, float* rs, uint1
+@@ -2978,6 +3190,18 @@ void gr_norm_rs(const float* R, const float* w_norm, float eps, float* rs, uint1
  }
  void gr_mix_r(const float* R, const float* rs, const float* w_norm, const float* gated, float* mixed, uint16_t* mixed16,
                int64_t T, void* stream, uint16_t* mixed_h, uint16_t* mixed16_lo) {
@@ -2683,7 +2996,27 @@ index aacb8b06a..f883732b3 100644
      gr_mix_r_kernel<<<blocks_for(T * N), 256, 0, (cudaStream_t) stream>>>(R, rs, w_norm, gated, mixed, mixed16, T,
                                                                            mixed_h, mixed16_lo);
      check("gr_mix_r");
-@@ -3579,13 +3729,24 @@ void rms_rope_rows(const float* in, int64_t in_ts, int64_t in_hs, float* out, in
+@@ -3255,7 +3479,18 @@ static void gdn_recurrence_impl(int variant, float* state, const float* h, const
+                     gdn_rec_kh_kernel<<<HK * NCB, dim3(CB, RG), 0, cs>>>(state, h, gate, beta, y, T);
+                     sel = kGdnKeyHead;
+                 } else if (pipe) {   // the software-pipelined loads (same bits)
+-                    gdn_rec_cols_pipe_kernel<<<HV * NCB, dim3(CB, RG), 0, cs>>>(state, h, gate, beta, y, T);
++                    static const bool gdn_pipe2 = [] {
++                        const char* e = std::getenv("STRATA_GDN_PIPE");
++                        return e != nullptr && e[0] == '1';
++                    }();
++                    if (gdn_pipe2) {
++                        static std::atomic<bool> said_gdn_p2{false};
++                        if (!said_gdn_p2.exchange(true))
++                            std::fprintf(stderr, "prefill gdn: double-buffered 2-barrier recurrence active (STRATA_GDN_PIPE=1)\n");
++                        gdn_rec_cols_pipe2_sm61_kernel<<<HV * NCB, dim3(CB, RG), 0, cs>>>(state, h, gate, beta, y, T);
++                    } else {
++                        gdn_rec_cols_pipe_kernel<<<HV * NCB, dim3(CB, RG), 0, cs>>>(state, h, gate, beta, y, T);
++                    }
+                     sel = kGdnPipe;
+                 } else {
+                     gdn_rec_cols_kernel<<<HV * NCB, dim3(CB, RG), 0, cs>>>(state, h, gate, beta, y, T);
+@@ -3579,13 +3814,24 @@ void rms_rope_rows(const float* in, int64_t in_ts, int64_t in_hs, float* out, in
  }
  void split_q(const float* q_full, float* q, int64_t T, void* stream) {
      const int64_t n = CompiledQsaQueryRows::elements(T);
@@ -2713,10 +3046,10 @@ index aacb8b06a..f883732b3 100644
  
 diff --git a/engine/src/prefill/mmq_dense_sm61.cuh b/engine/src/prefill/mmq_dense_sm61.cuh
 new file mode 100644
-index 000000000..8defa7828
+index 000000000..d1ff74d5c
 --- /dev/null
 +++ b/engine/src/prefill/mmq_dense_sm61.cuh
-@@ -0,0 +1,564 @@
+@@ -0,0 +1,630 @@
 +// src/prefill/mmq_dense_sm61.cuh - Pascal GP102 (sm_61) native INT8 DP4A dense prefill GEMM.
 +//
 +// Targets dense quantized prefill projections (GDN qkv/gate/out, QSA q/k/v/o, shared expert) on sm_61
@@ -2839,7 +3172,7 @@ index 000000000..8defa7828
 +
 +// BM=64, BN=128, BK=32 (8 x int8x4), 256 threads (16x16 grid, 4x8 outputs/thread).
 +// Double-buffered smem: ~15.5 KB/CTA -> 2 CTAs/SM on GP102 (96 KB smem/SM, 64K regs/SM).
-+template <int TY>
++template <int TY, bool SWPIPE = false>
 +__global__ void __launch_bounds__(256, 2) gemm_dp4a_sm61_kernel(const int8_t* __restrict__ Xq,
 +                                                                const float* __restrict__ Xd,
 +                                                                const float* __restrict__ Xs,
@@ -3054,18 +3387,49 @@ index 000000000..8defa7828
 +            for (int i = 0; i < 4; ++i)
 +#pragma unroll
 +                for (int j = 0; j < 8; ++j) iacc[i][j] = 0;
++            auto run_k4_half = [&](int k4_base) {
++                if constexpr (SWPIPE) {
++                    int ar[2][4], br[2][8];
++                    {
++                        const int4 a4 = *reinterpret_cast<const int4*>(&As[cur][k4_base][ty * 4]);
++                        const int4 b0 = *reinterpret_cast<const int4*>(&Bs[cur][k4_base][tx * 4]);
++                        const int4 b1 = *reinterpret_cast<const int4*>(&Bs[cur][k4_base][64 + tx * 4]);
++                        ar[0][0] = a4.x; ar[0][1] = a4.y; ar[0][2] = a4.z; ar[0][3] = a4.w;
++                        br[0][0] = b0.x; br[0][1] = b0.y; br[0][2] = b0.z; br[0][3] = b0.w;
++                        br[0][4] = b1.x; br[0][5] = b1.y; br[0][6] = b1.z; br[0][7] = b1.w;
++                    }
 +#pragma unroll
-+            for (int k4 = 0; k4 < 4; ++k4) {
-+                const int4 a4 = *reinterpret_cast<const int4*>(&As[cur][k4][ty * 4]);
-+                const int4 b0 = *reinterpret_cast<const int4*>(&Bs[cur][k4][tx * 4]);
-+                const int4 b1 = *reinterpret_cast<const int4*>(&Bs[cur][k4][64 + tx * 4]);
-+                const int ar[4] = {a4.x, a4.y, a4.z, a4.w};
-+                const int br[8] = {b0.x, b0.y, b0.z, b0.w, b1.x, b1.y, b1.z, b1.w};
++                    for (int s4 = 0; s4 < 4; ++s4) {
++                        const int p = s4 & 1, np = p ^ 1;
++                        if (s4 + 1 < 4) {
++                            const int4 a4 = *reinterpret_cast<const int4*>(&As[cur][k4_base + s4 + 1][ty * 4]);
++                            const int4 b0 = *reinterpret_cast<const int4*>(&Bs[cur][k4_base + s4 + 1][tx * 4]);
++                            const int4 b1 = *reinterpret_cast<const int4*>(&Bs[cur][k4_base + s4 + 1][64 + tx * 4]);
++                            ar[np][0] = a4.x; ar[np][1] = a4.y; ar[np][2] = a4.z; ar[np][3] = a4.w;
++                            br[np][0] = b0.x; br[np][1] = b0.y; br[np][2] = b0.z; br[np][3] = b0.w;
++                            br[np][4] = b1.x; br[np][5] = b1.y; br[np][6] = b1.z; br[np][7] = b1.w;
++                        }
 +#pragma unroll
-+                for (int i = 0; i < 4; ++i)
++                        for (int i = 0; i < 4; ++i)
 +#pragma unroll
-+                    for (int j = 0; j < 8; ++j) iacc[i][j] = dp4a_s8(ar[i], br[j], iacc[i][j]);
-+            }
++                            for (int j = 0; j < 8; ++j) iacc[i][j] = dp4a_s8(ar[p][i], br[p][j], iacc[i][j]);
++                    }
++                } else {
++#pragma unroll
++                    for (int s4 = 0; s4 < 4; ++s4) {
++                        const int4 a4 = *reinterpret_cast<const int4*>(&As[cur][k4_base + s4][ty * 4]);
++                        const int4 b0 = *reinterpret_cast<const int4*>(&Bs[cur][k4_base + s4][tx * 4]);
++                        const int4 b1 = *reinterpret_cast<const int4*>(&Bs[cur][k4_base + s4][64 + tx * 4]);
++                        const int ar[4] = {a4.x, a4.y, a4.z, a4.w};
++                        const int br[8] = {b0.x, b0.y, b0.z, b0.w, b1.x, b1.y, b1.z, b1.w};
++#pragma unroll
++                        for (int i = 0; i < 4; ++i)
++#pragma unroll
++                            for (int j = 0; j < 8; ++j) iacc[i][j] = dp4a_s8(ar[i], br[j], iacc[i][j]);
++                    }
++                }
++            };
++            run_k4_half(0);
 +            {
 +                const float4 ad4 = *reinterpret_cast<const float4*>(&Ad_s[cur][ty * 4]);
 +                const float ad[4] = {ad4.x, ad4.y, ad4.z, ad4.w};
@@ -3080,18 +3444,7 @@ index 000000000..8defa7828
 +                        iacc[i][j] = 0;
 +                    }
 +            }
-+#pragma unroll
-+            for (int k4 = 4; k4 < 8; ++k4) {
-+                const int4 a4 = *reinterpret_cast<const int4*>(&As[cur][k4][ty * 4]);
-+                const int4 b0 = *reinterpret_cast<const int4*>(&Bs[cur][k4][tx * 4]);
-+                const int4 b1 = *reinterpret_cast<const int4*>(&Bs[cur][k4][64 + tx * 4]);
-+                const int ar[4] = {a4.x, a4.y, a4.z, a4.w};
-+                const int br[8] = {b0.x, b0.y, b0.z, b0.w, b1.x, b1.y, b1.z, b1.w};
-+#pragma unroll
-+                for (int i = 0; i < 4; ++i)
-+#pragma unroll
-+                    for (int j = 0; j < 8; ++j) iacc[i][j] = dp4a_s8(ar[i], br[j], iacc[i][j]);
-+            }
++            run_k4_half(4);
 +            {
 +                const float4 ad4 = *reinterpret_cast<const float4*>(&Ad_s[cur][ty * 4]);
 +                const float ad[4] = {ad4.x, ad4.y, ad4.z, ad4.w};
@@ -3112,17 +3465,45 @@ index 000000000..8defa7828
 +#pragma unroll
 +                for (int j = 0; j < 8; ++j) iacc[i][j] = 0;
 +
++            if constexpr (SWPIPE) {
++                int ar[2][4], br[2][8];
++                {
++                    const int4 a4 = *reinterpret_cast<const int4*>(&As[cur][0][ty * 4]);
++                    const int4 b0 = *reinterpret_cast<const int4*>(&Bs[cur][0][tx * 4]);
++                    const int4 b1 = *reinterpret_cast<const int4*>(&Bs[cur][0][64 + tx * 4]);
++                    ar[0][0] = a4.x; ar[0][1] = a4.y; ar[0][2] = a4.z; ar[0][3] = a4.w;
++                    br[0][0] = b0.x; br[0][1] = b0.y; br[0][2] = b0.z; br[0][3] = b0.w;
++                    br[0][4] = b1.x; br[0][5] = b1.y; br[0][6] = b1.z; br[0][7] = b1.w;
++                }
 +#pragma unroll
-+            for (int k4 = 0; k4 < 8; ++k4) {
-+                const int4 a4 = *reinterpret_cast<const int4*>(&As[cur][k4][ty * 4]);
-+                const int4 b0 = *reinterpret_cast<const int4*>(&Bs[cur][k4][tx * 4]);
-+                const int4 b1 = *reinterpret_cast<const int4*>(&Bs[cur][k4][64 + tx * 4]);
-+                const int ar[4] = {a4.x, a4.y, a4.z, a4.w};
-+                const int br[8] = {b0.x, b0.y, b0.z, b0.w, b1.x, b1.y, b1.z, b1.w};
++                for (int k4 = 0; k4 < 8; ++k4) {
++                    const int p = k4 & 1, np = p ^ 1;
++                    if (k4 + 1 < 8) {
++                        const int4 a4 = *reinterpret_cast<const int4*>(&As[cur][k4 + 1][ty * 4]);
++                        const int4 b0 = *reinterpret_cast<const int4*>(&Bs[cur][k4 + 1][tx * 4]);
++                        const int4 b1 = *reinterpret_cast<const int4*>(&Bs[cur][k4 + 1][64 + tx * 4]);
++                        ar[np][0] = a4.x; ar[np][1] = a4.y; ar[np][2] = a4.z; ar[np][3] = a4.w;
++                        br[np][0] = b0.x; br[np][1] = b0.y; br[np][2] = b0.z; br[np][3] = b0.w;
++                        br[np][4] = b1.x; br[np][5] = b1.y; br[np][6] = b1.z; br[np][7] = b1.w;
++                    }
 +#pragma unroll
-+                for (int i = 0; i < 4; ++i)
++                    for (int i = 0; i < 4; ++i)
 +#pragma unroll
-+                    for (int j = 0; j < 8; ++j) iacc[i][j] = dp4a_s8(ar[i], br[j], iacc[i][j]);
++                        for (int j = 0; j < 8; ++j) iacc[i][j] = dp4a_s8(ar[p][i], br[p][j], iacc[i][j]);
++                }
++            } else {
++#pragma unroll
++                for (int k4 = 0; k4 < 8; ++k4) {
++                    const int4 a4 = *reinterpret_cast<const int4*>(&As[cur][k4][ty * 4]);
++                    const int4 b0 = *reinterpret_cast<const int4*>(&Bs[cur][k4][tx * 4]);
++                    const int4 b1 = *reinterpret_cast<const int4*>(&Bs[cur][k4][64 + tx * 4]);
++                    const int ar[4] = {a4.x, a4.y, a4.z, a4.w};
++                    const int br[8] = {b0.x, b0.y, b0.z, b0.w, b1.x, b1.y, b1.z, b1.w};
++#pragma unroll
++                    for (int i = 0; i < 4; ++i)
++#pragma unroll
++                        for (int j = 0; j < 8; ++j) iacc[i][j] = dp4a_s8(ar[i], br[j], iacc[i][j]);
++                }
 +            }
 +
 +            const float4 ad4 = *reinterpret_cast<const float4*>(&Ad_s[cur][ty * 4]);
@@ -3185,6 +3566,14 @@ index 000000000..8defa7828
 +inline bool hc_q8_enabled() {
 +    static const bool on = [] {
 +        const char* e = std::getenv("STRATA_HC_PREFILL_Q8_MMQ");
++        return e != nullptr && e[0] == '1';
++    }();
++    return on;
++}
++
++inline bool swpipe_enabled() {
++    static const bool on = [] {
++        const char* e = std::getenv("STRATA_MMQ_SWPIPE");
 +        return e != nullptr && e[0] == '1';
 +    }();
 +    return on;
@@ -3254,24 +3643,34 @@ index 000000000..8defa7828
 +
 +        const dim3 ggrid((unsigned) ((N + 127) / 128), (unsigned) ((ts + 63) / 64));
 +        float* Y_sl = Y + t0 * ldy;
++        const bool swp = swpipe_enabled();
++        if (swp) {
++            static std::atomic<bool> logged_swp{false};
++            if (!logged_swp.exchange(true))
++                std::fprintf(stderr, "prefill gemm: Pascal sm_61 DP4A MMQ register software pipeline active (STRATA_MMQ_SWPIPE=1)\n");
++        }
 +        switch (ggml_type) {
 +            case 23:
-+                detail::gemm_dp4a_sm61_kernel<23><<<ggrid, 256, 0, stream>>>(Xq, Xd, nullptr, W_bytes, Y_sl, ts, N, K, ldy, beta);
++                detail::gemm_dp4a_sm61_kernel<23, false><<<ggrid, 256, 0, stream>>>(Xq, Xd, nullptr, W_bytes, Y_sl, ts, N, K, ldy, beta);
 +                break;
 +            case 12:
-+                detail::gemm_dp4a_sm61_kernel<12><<<ggrid, 256, 0, stream>>>(Xq, Xd, Xs, W_bytes, Y_sl, ts, N, K, ldy, beta);
++                if (swp) detail::gemm_dp4a_sm61_kernel<12, true><<<ggrid, 256, 0, stream>>>(Xq, Xd, Xs, W_bytes, Y_sl, ts, N, K, ldy, beta);
++                else detail::gemm_dp4a_sm61_kernel<12, false><<<ggrid, 256, 0, stream>>>(Xq, Xd, Xs, W_bytes, Y_sl, ts, N, K, ldy, beta);
 +                break;
 +            case 13:
-+                detail::gemm_dp4a_sm61_kernel<13><<<ggrid, 256, 0, stream>>>(Xq, Xd, Xs, W_bytes, Y_sl, ts, N, K, ldy, beta);
++                if (swp) detail::gemm_dp4a_sm61_kernel<13, true><<<ggrid, 256, 0, stream>>>(Xq, Xd, Xs, W_bytes, Y_sl, ts, N, K, ldy, beta);
++                else detail::gemm_dp4a_sm61_kernel<13, false><<<ggrid, 256, 0, stream>>>(Xq, Xd, Xs, W_bytes, Y_sl, ts, N, K, ldy, beta);
 +                break;
 +            case 14:
-+                detail::gemm_dp4a_sm61_kernel<14><<<ggrid, 256, 0, stream>>>(Xq, Xd, nullptr, W_bytes, Y_sl, ts, N, K, ldy, beta);
++                if (swp) detail::gemm_dp4a_sm61_kernel<14, true><<<ggrid, 256, 0, stream>>>(Xq, Xd, nullptr, W_bytes, Y_sl, ts, N, K, ldy, beta);
++                else detail::gemm_dp4a_sm61_kernel<14, false><<<ggrid, 256, 0, stream>>>(Xq, Xd, nullptr, W_bytes, Y_sl, ts, N, K, ldy, beta);
 +                break;
 +            case 20:
-+                detail::gemm_dp4a_sm61_kernel<20><<<ggrid, 256, 0, stream>>>(Xq, Xd, nullptr, W_bytes, Y_sl, ts, N, K, ldy, beta);
++                detail::gemm_dp4a_sm61_kernel<20, false><<<ggrid, 256, 0, stream>>>(Xq, Xd, nullptr, W_bytes, Y_sl, ts, N, K, ldy, beta);
 +                break;
 +            case 8:
-+                detail::gemm_dp4a_sm61_kernel<8><<<ggrid, 256, 0, stream>>>(Xq, Xd, nullptr, W_bytes, Y_sl, ts, N, K, ldy, beta);
++                if (swp) detail::gemm_dp4a_sm61_kernel<8, true><<<ggrid, 256, 0, stream>>>(Xq, Xd, nullptr, W_bytes, Y_sl, ts, N, K, ldy, beta);
++                else detail::gemm_dp4a_sm61_kernel<8, false><<<ggrid, 256, 0, stream>>>(Xq, Xd, nullptr, W_bytes, Y_sl, ts, N, K, ldy, beta);
 +                break;
 +            default:
 +                return false;

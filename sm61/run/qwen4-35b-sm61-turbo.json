@@ -88,7 +88,10 @@
   "STRATA_WAIT_BACKOFF_SM61": "1",
   "STRATA_SKIP_DEAD_PCIE_WAIT": "1",
   "STRATA_FUSE_WAIT": "2",
-  "STRATA_ARGMAX_ROWS_SM70": "1"
+  "STRATA_ARGMAX_ROWS_SM70": "1",
+  "STRATA_MMQ_SWPIPE": "1",
+  "STRATA_GDN_PIPE": "1",
+  "STRATA_QSA_INT8_DP4A": "1"
  },
  "drafting": "mtp",
  "user_args": [

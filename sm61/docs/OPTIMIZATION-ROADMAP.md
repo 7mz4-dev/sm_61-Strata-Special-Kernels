@@ -95,19 +95,40 @@ Round 3 adds four major `sm_61` subsystems on top of Round 2 (patch `strata-sm61
   - `--spec 4`: P1 decode `82.5 tok/s`, P3 decode `98.8 tok/s`.
   - **`--spec 5` vs `--spec 6`:** On R3-W12, `--spec 5` peaked at **108.02 tok/s** P3 decode (vs `104.21` at `--spec 6`); on R3-W3 combined, `--spec 6` hit the **108.54 tok/s** P3 record (vs `92.02` single-run at `--spec 5`). Both `--spec 5` and `--spec 6` sit in the optimal window; `--spec 6` remains the safe default while `--spec 5` is worth multi-run tuning for latency-sensitive workloads.
 - **`--batch 1` Single-Stream VRAM Profile (`turbo_r3_b1.json`):** Dropping from `--batch 2` to `--batch 1` frees **1.43 GiB VRAM**, expanding the resident expert cache from **3,027 slots (4.80 GiB, 29.6%) → 3,923 slots (6.23 GiB, 38.3%) (+896 slots)**. Expert hit rate rose `81.4% → 85.6%` on P3 and `61.2% → 74.1%` on P5, lifting **91K decode from 62.09 → 94.78 tok/s (+56.5% vs baseline)** and 91K prefill to **1,009.04 tok/s** (`+34.9%`).
-- **Verified Winning Round 3 Env Set:** `STRATA_DENSE_MMQ=1`, `STRATA_HC_PREFILL_Q8_MMQ=1`, `STRATA_I8_Q4K_DOWN=1`, `STRATA_KQ_KQUANT_DP4A=1`, `STRATA_SELECT_SIMT=4`, `STRATA_GR_DP4A_SM61=1`, `STRATA_CVEC_VEC4=1`, `STRATA_WAIT_BACKOFF_SM61=1`, `STRATA_SKIP_DEAD_PCIE_WAIT=1`, `STRATA_FUSE_WAIT=2`.
+- **Verified Winning Round 3 Env Set (Waves 1–3):** `STRATA_DENSE_MMQ=1`, `STRATA_HC_PREFILL_Q8_MMQ=1`, `STRATA_I8_Q4K_DOWN=1`, `STRATA_KQ_KQUANT_DP4A=1`, `STRATA_SELECT_SIMT=4`, `STRATA_GR_DP4A_SM61=1`, `STRATA_CVEC_VEC4=1`, `STRATA_WAIT_BACKOFF_SM61=1`, `STRATA_SKIP_DEAD_PCIE_WAIT=1`, `STRATA_FUSE_WAIT=2`.
+
+### 1.5 Round 3 Wave 4 (`W4-A/B/C`) Final Measured A/B Results (GTX 1080 Ti 11 GB, CUDA 12.8.93)
+
+Wave 4 implements three zero-spill `sm_61` micro-architecture wins (`STRATA_MMQ_SWPIPE=1`, `STRATA_GDN_PIPE=1`, `STRATA_QSA_INT8_DP4A=1`), setting new all-time prefill records across P2–P5 while keeping **0/6 PTXAS spills** and **2/2 verbatim needle recall at 91,487 tokens**:
+
+- **PTXAS 0-Spill Gate (`TOTAL_SPILLING_WAVE4=0`):**
+  - **W4-A (`STRATA_MMQ_SWPIPE=1` — `gemm_dp4a_sm61_kernel<8/12/13/14, true>`):** `Q8_0` 113 regs / 14,336 B, `Q4_K` 107 regs / 15,872 B, `Q5_K` 108 regs / 15,872 B, `Q6_K` 115 regs / 15,360 B — **0/0B spills, 2 CTAs/SM**.
+  - **W4-B (`STRATA_GDN_PIPE=1` — `gdn_rec_cols_pipe2_sm61_kernel`):** **70 regs**, 3,072 B smem — **0/0B spills, 4 CTAs/SM**.
+  - **W4-C (`STRATA_QSA_INT8_DP4A=1` — `ps_score_x_dp4a_kernel`):** **64 regs** (down from 105 regs!), 19,968 B smem — **0/0B spills, 3 CTAs/SM**.
+
+**Comparison: Baseline vs R3-W3 vs R3-W4 (`W4-A + W4-B + W4-C`, `--spec 6 --batch 2`, greedy `temp=0`, `seed=42`, `cache_prompt=false`):**
+
+| Prompt | Tok (In→Out) | Prefill Base | Prefill R3-W3 | **Prefill R3-W4 (Δ vs Base)** | Decode Base | Decode R3-W3 | **Decode R3-W4 (Δ vs Base)** | TTFT Base → R3-W4 |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| `P1_tiny` | 99→256 | 96.07 | 124.53 | **123.72 (+28.8%)** | 72.21 | 77.57 | **78.12 (+8.2%)** | 1.03s → **0.80s** |
+| `P2_small` | 1,678→256 | 540.15 | 929.59 | **940.23 (+74.1%)** | 83.04 | 88.57 | **87.27 (+5.1%)** | 3.11s → **1.78s** |
+| `P3_med` | 7,094→256 | 752.18 | 1,048.66 | **1,055.78 (+40.4%)** | 92.04 | 108.54 | **95.35 (+3.6%)** | 9.43s → **6.72s** |
+| `P4_large` | 28,427→128 | 753.67 | 1,055.01 | **1,060.78 (+40.7%)** | 76.67 | 90.54 | **85.45 (+11.5%)** | 37.72s → **26.80s** (-10.9s) |
+| `P5_91K` | 91,487→24 | 747.74 | 1,041.85 | **1,047.95 (+40.1%)** | 60.57 | 64.36 | **63.16 (+4.3%)** | 122.35s → **87.30s** (-35.1s) |
+
+- **Complete Verified `sm_61` Turbo Env Set (13 flags):** Waves 1–3 (`STRATA_DENSE_MMQ=1`, `STRATA_HC_PREFILL_Q8_MMQ=1`, `STRATA_I8_Q4K_DOWN=1`, `STRATA_KQ_KQUANT_DP4A=1`, `STRATA_SELECT_SIMT=4`, `STRATA_GR_DP4A_SM61=1`, `STRATA_CVEC_VEC4=1`, `STRATA_WAIT_BACKOFF_SM61=1`, `STRATA_SKIP_DEAD_PCIE_WAIT=1`, `STRATA_FUSE_WAIT=2`) + Wave 4 (`STRATA_MMQ_SWPIPE=1`, `STRATA_GDN_PIPE=1`, `STRATA_QSA_INT8_DP4A=1`).
 
 ---
 
-## 2. Wave 4 Outlook (R3-P3) & Next-Horizon Enhancements
+## 2. Anti-Roadmap & Longer-Horizon Architectural Enhancements
 
-### 2.1 Wave 4 — Cross-Field Micro-Tuning (`R3-P3`, Ready for Next Iteration)
-1. **Dense MMQ Software Pipeline (`prefill/mmq_dense_sm61.cuh`):** Pascal lacks `cp.async`; prefetching the next `BK=32` global tile into double-buffered register fragments (`fragA[2]`, `fragB[2]`) while computing the current smem tile hides ~350-cycle GDDR5X latency on `Q5_K` / `Q8_0` dense prefill (keep ≤128 regs/thread for 2 CTAs/SM, 0 spills).
-2. **QSA Prefill Score 3-CTA & Direct INT8 DP4A (`kernels/cuda/qsa_pattn.cu`):** `ps_score_x_kernel<1>` uses 19,968 B smem (`3 × 19,968 = 59.9 KB <= 96 KB/SM`); gating `#if __CUDA_ARCH__ == 610 __launch_bounds__(256, 3)` (≤85 regs, 0 spills) lifts warp occupancy 25% → 37.5% to hide random KV gather latency, with an optional direct INT8 DP4A score path for `--kv int8`.
-3. **GDN Recurrence Two-Stage Register Pipeline (`prefill/kernels.cu`):** Enable two-stage register pipelining on `gdn_rec_cols_pipe_kernel` (`128` threads, `4,608 B` smem) on `sm_61` with `__launch_bounds__(128, 4)` (≤128 regs → 4 CTAs/SM, 0 spills) while preserving exact timestep recurrence order.
+### 2.1 Verified Anti-Roadmap Traps (Do Not Enable on 11 GiB `sm_61`)
+1. **W4-D Cold-Expert Split (`STRATA_PF_EXPERT_COLD_SPLIT=1` — REMOVED):** Checking `avg = cap_entries / cap_groups <= 8` does **not** guarantee that every individual expert group has `cn <= 8` (skewed Zipfian routing leaves hot experts with `cn > 8`). Dispatching such groups into an `NCM=8` `kqexp60` kernel leaves rows `>= 8` uncomputed, producing **`non-finite logits (#879)` (NaN)** on short prompts (reproduced on P1 99-tok). Any future hybrid cold-expert split must partition *per-group* (`max_group_cn <= 8`), never by batch average.
+2. **`STRATA_KV_MAIN_OFF=1` / `STRATA_EMBED_VRAM=1` on 11 GiB:** Evicts resident expert cache slots (`3,027 → 910`), regressing P3/P4 prefill `-17.4% / -18.5%` and decode `-51.5% / -31.8%`.
+3. **FP16 Math (`cublasHgemm`, `HFMA2`, `SIMT=3`), >48 KiB smem/CTA, or `__nanosleep()`:** Incompatible with or crippled on Pascal GP102 (`sm_61`).
 
 ### 2.2 Longer-Horizon Architectural Enhancements
-1. **Hot/Cold Hybrid MoE Prefill Dispatch (`STRATA_PF_EXPERT_COLD_SPLIT=1`):**
+1. **Per-Group Hot/Cold Hybrid MoE Prefill Dispatch:**
    - Zipfian expert routing during prefill leaves many experts with small token counts (`M <= 8`), wasting compute in `native_expert_i8`'s `bm=64/128` tiles.
    - Split routed groups by token count: dispatch hot experts (`M >= 16`) to `native_expert_i8` (`tm=4/8`) and route cold experts (`M <= 8`) directly to the new `NCM=8` DP4A `kq_expert_sm60` kernel. Expected **+3–5%** prefill on skewed prompts.
 2. **CUDA Graphs Coverage Expansion (Beyond Verify Windows):**
