@@ -411,6 +411,7 @@ Found a faster setting, a bug, or a new trick for sm_61 cards?
 - Niko / Strata engine and Qwen4 support.
 - `zzzprojectpage` for the original P100 sm_60 groundwork.
 - Unsloth, Omko, ISTA-DASLab for open quantizations; `alesha-pro` for the steering weights.
+- Myrinia for the sm_61 Turbo kernel patch ([PR #16](https://github.com/7mz4-dev/sm_61-Strata-Special-Kernels/pull/16)): the DP4A prefill and decode kernels plus the profiling work behind them. The +19-22% prefill and +25% decode in the Embedl results above come from that work. Thank you.
 - Qwen team for the base model.
 
 ## Safety
