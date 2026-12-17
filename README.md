@@ -204,6 +204,8 @@ An optional, feature-flagged 4th patch (`sm61/patches/strata-sm61-turbo-opt.patc
 
 No CUDA errors and coherent output. The first run on the same box was bound by RAM/swap pressure (both arms 27–41 tok/s) until RAM was freed (8.7 GiB used, swap empty). The 71.6K decode row is only 24 tokens so it is the noisiest. Greedy text differs slightly between arms from different FP accumulation order.
 
+Thanks to Myrinia for the sm_61 Turbo kernel patch ([PR #16](https://github.com/7mz4-dev/sm_61-Strata-Special-Kernels/pull/16)): the DP4A prefill and decode kernels plus the profiling work behind these gains.
+
 ### Native Hardware Roofline Reached (DDR4-3200 + 11 GiB GDDR5X)
 
 Single-request (`--batch 1`) Qwen4-35B-A3B IQ4_XS + MTP on a GTX 1080 Ti (11 GiB) + Ryzen 9 3900X (single-CCD `CPUAffinity=0-6`, 6 workers) + dual-channel DDR4-3200 has reached the native hardware bandwidth ceiling.
@@ -411,7 +413,6 @@ Found a faster setting, a bug, or a new trick for sm_61 cards?
 - Niko / Strata engine and Qwen4 support.
 - `zzzprojectpage` for the original P100 sm_60 groundwork.
 - Unsloth, Omko, ISTA-DASLab for open quantizations; `alesha-pro` for the steering weights.
-- Myrinia for the sm_61 Turbo kernel patch ([PR #16](https://github.com/7mz4-dev/sm_61-Strata-Special-Kernels/pull/16)): the DP4A prefill and decode kernels plus the profiling work behind them. The +19-22% prefill and +25% decode in the Embedl results above come from that work. Thank you.
 - Qwen team for the base model.
 
 ## Safety
