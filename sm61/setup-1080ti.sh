@@ -1,8 +1,9 @@
 #!/bin/bash
-# sm61 setup helper. Run from the PATCHED Strata source root (the tree where
-# patches/strata-sm61-port.patch was applied), with the sm_61 repo cloned as
-# its sibling directory. This script builds; it does not clone, patch, or
-# download model files (see notes at the end).
+# sm61 setup helper. Run from the PATCHED Strata source root (after applying
+# patches/strata-sm61-port.patch, strata-iqtypes-sm61.patch,
+# strata-usage-percent-fix.patch, and strata-sm61-turbo-opt.patch in order),
+# with the sm_61 repo cloned as its sibling directory. This script builds; it
+# does not clone, patch, or download model files (see notes at the end).
 set -e
 
 echo "--- 1. Card check (want 5508 MHz, no overclock) ---"

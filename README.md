@@ -170,6 +170,47 @@ split (cache 6,823 -> 5,122 slots). SSD spill is single-stage only, so a
 layer split cannot spill parked chats to disk. `--spec 8` still beat 4
 and 2 on decode.
 
+### `sm_61` Turbo Optimization Patch (`strata-sm61-turbo-opt.patch`)
+
+An optional, feature-flagged 4th patch (`sm61/patches/strata-sm61-turbo-opt.patch`) adds native Pascal GP102 (`sm_61`) **`__dp4a` (`IDP.4A.S8.S8`)** kernels across both prefill and decode while preserving `sm_60` (P100) compatibility:
+
+- **Prefill (`+28.8%` to `+74.1%`, up to `1,060.8 tok/s`):** Native `sm_61` DP4A dense prefill MMQ (`Q8_0`, `Q4_K`, `Q5_K`, `Q6_K`, `IQ4_NL`, `IQ4_XS`) with double-buffered register software pipelining (`STRATA_MMQ_SWPIPE=1`), native `sm_61` INT8 DP4A MoE expert `Q4_K` Down (`TM=2`), direct Hyper-Connection `Q8_0` DP4A MMQ (eliminating `Q8→BF16→F32` scratch + narrow FP32 SGEMMs), per-32-dim INT8 DP4A QSA block scorer (`STRATA_SELECT_SIMT=4`), 3-CTA INT8 DP4A QSA attention score (`STRATA_QSA_INT8_DP4A=1`, 64 regs), 4-CTA 2-stage GDN recurrence pipeline (`STRATA_GDN_PIPE=1`, 70 regs), and 128-bit vectorized GR/prefill glue kernels.
+- **Decode (`+3.6%` to `+18.1%`, up to `108.5 tok/s`):** Native `sm_61` `__dp4a` + `NCM=8` IQ4_XS/IQ4_NL & Q4_K expert kernels, selective `sm_61` `__dp4a` dense GEMVs (`Q4_0` draft head, `Q8_0`, `IQ4_NL`, `IQ4_XS`, `Q5_K`, `Q6_K`), `fused_gr_sm60` `sm_61` DP4A + auto-enable fix, `float4` `cvec` kernel, and wait-flag fusion / `clock64()` backoff / dead PCIe-wait skip.
+- **Build & verification:** **0 PTXAS register spills** across all 79 new/modified kernels (0/73 Wave 1–3 + 0/6 Wave 4) on CUDA 12.8, **0 CUDA errors**, clean CUDA Graph capture on all verify windows, and **2/2 verbatim needle recall** at 91,487 tokens.
+
+**Measured A/B on GTX 1080 Ti 11 GB (CUDA 12.8, `--spec 6 --batch 2`, greedy `temp=0`, `seed=42`, `cache_prompt=false`):**
+
+| Prompt | Tokens (In→Out) | Prefill Baseline | **Prefill Turbo W4 (Δ)** | Decode Baseline | **Decode Turbo W3 / W4 (Δ)** | TTFT Baseline → Turbo W4 |
+|---|---:|---:|---:|---:|---:|---:|
+| Short decode | 99 → 256 | 96.1 tok/s | **123.7 tok/s (+28.8%)** | 72.2 tok/s | **77.6 / 78.1 tok/s (+8.2%)** | 1.03s → **0.80s** |
+| Small code | 1,678 → 256 | 540.2 tok/s | **940.2 tok/s (+74.1%)** | 83.0 tok/s | **88.6 / 87.3 tok/s (+5.1–6.7%)** | 3.11s → **1.78s** |
+| Medium (7K) | 7,094 → 256 | 752.2 tok/s | **1,055.8 tok/s (+40.4%)** | 92.0 tok/s | **108.5 / 95.4 tok/s (+3.6–17.9%)** | 9.43s → **6.72s** |
+| Large (28K) | 28,427 → 128 | 753.7 tok/s | **1,060.8 tok/s (+40.7%)** | 76.7 tok/s | **90.5 / 85.5 tok/s (+11.5–18.1%)** | 37.72s → **26.80s** (-10.9s) |
+| Long needle (91K) | 91,487 → 24 | 747.7 tok/s | **1,048.0 tok/s (+40.1%)** | 60.6 tok/s | **64.4 / 63.2 tok/s (+4.3–6.3%)** | 122.35s → **87.30s** (-35.1s) |
+
+- **`--batch 1` single-stream milestone:** Dropping `--batch 2` → `--batch 1` frees **1.43 GiB VRAM** (+896 resident expert cache slots: `3,027 → 3,923`), reaching **120.32 tok/s decode (+30.7%)** and **1,061.53 tok/s prefill (+41.1%)** on 7K (87.9% expert hit), and **1,051.90 tok/s prefill (+40.7%, -35.4s TTFT)** / **79.53 tok/s decode (+31.3%, 2/2 exact needles)** on 91K (82.4% expert hit; up to `94.8 tok/s` in Wave 1+2).
+- **Nsight Systems (`nsys`) roofline proof:** Confirms **0.0%** remaining FP16/dequant MoE fallback (down from 30.1% in Round 2), `-77.5%` FP32 SGEMM time, and the Top-4 GPU kernels (`49.5%` of total GPU time) running 100% native `sm_61` INT8 `IDP.4A.S8.S8`.
+- **`--spec 0..6` sweep:** Strata's native IQ pack enforces `--spec >= 2`. `--spec 5` and `--spec 6` sit in the optimal window (`108.0–108.5 tok/s` on 7K `--batch 2` decode), while `--spec 2/3` lose ~25–30 tok/s.
+- **Quick usage:** Apply `sm61/patches/strata-sm61-turbo-opt.patch` after the base patches and serve with `sm61/run/qwen4-35b-sm61-turbo.json` (enables all 13 verified `sm_61` Turbo flags incl. `STRATA_MMQ_SWPIPE=1`, `STRATA_GDN_PIPE=1`, `STRATA_QSA_INT8_DP4A=1`). Full technical details, PTXAS/SASS audit gates, and roadmap are in [`sm61/docs/OPTIMIZATION-ROADMAP.md`](sm61/docs/OPTIMIZATION-ROADMAP.md).
+
+### Native Hardware Roofline Reached (DDR4-3200 + 11 GiB GDDR5X)
+
+Single-request (`--batch 1`) Qwen4-35B-A3B IQ4_XS + MTP on a GTX 1080 Ti (11 GiB) + Ryzen 9 3900X (single-CCD `CPUAffinity=0-6`, 6 workers) + dual-channel DDR4-3200 has reached the native hardware bandwidth ceiling.
+
+- **Verified metrics (250 W / +1000 MHz mem / +100 MHz core):** up to **159.37 tok/s decode (+46.7%)** and **1,259.2 tok/s prefill** (peak 1,262.4 tok/s); lowest verify window **21.05 ms (-36.2%)** at a **95.1%** resident expert cache hit rate (3,355 slots).
+- **`nsys` roofline breakdown:** ~49% (~10.3 ms) Pascal GDDR5X compute + MTP, ~51% (~10.7 ms) CPU DDR4 cold-expert GEMV (~40 GB/s dual-channel DDR4 ceiling).
+- **Why NVML shows 100% GPU utilization at only ~85-100 W:** 1-block spin-wait polling kernels (`wait_flag_ge_backoff_kernel`) keep the GPU "active" while it waits on DDR4.
+- **Scaling further** at IQ4_XS quality needs more hardware bandwidth/VRAM (DDR5 ~85-95 GB/s -> ~200-250 tok/s; >=24 GiB VRAM -> ~250-350+ tok/s) or multi-request batching (`--parallel 2+`).
+
+Details: [`sm61/docs/GOAL200-DECODE-FINDINGS.md`](sm61/docs/GOAL200-DECODE-FINDINGS.md); reproduce with [`sm61/bench/run_5prompt_bench.py`](sm61/bench/run_5prompt_bench.py).
+
+### Zero-Extra-Power Boot Tuning (175 W Cap + +1000 MHz Mem / +100 MHz Core)
+
+Keeping the stock 175 W power limit while applying a **+1000 MHz NVML memory offset** (restores the stock 5508 MHz GDDR5X from the CUDA P2 5005 MHz throttle) and a **+100 MHz core offset** (GPU Boost 3.0 V/F curve efficiency shift) adds **~+8-10 tok/s decode and ~+10% prefill at 0 W extra peak power** (~84-99 W decode draw, 55-57 C).
+
+- [`sm61/run/nvidia-oc-sm61.py`](sm61/run/nvidia-oc-sm61.py): headless NVML (ctypes) offset tool, no X11/`nvidia-settings`; verifies the applied offsets and exits non-zero on error.
+- [`sm61/run/nvidia-powerlimit-sm61.service.example`](sm61/run/nvidia-powerlimit-sm61.service.example): systemd oneshot (`nvidia-smi -pm 1`, `-pl 175`, then the script) so the tuning persists across reboots.
+
 ## Get started
 
 You need: Linux, a driver new enough for CUDA 12.8 (570.26 or newer; tested on 580.178.04),
@@ -201,6 +242,7 @@ cd strata-qwen4
 git checkout 781d7d5   # base this port was built on
 git apply ../sm_61-Strata-Special-Kernels/sm61/patches/strata-sm61-port.patch
 git apply ../sm_61-Strata-Special-Kernels/sm61/patches/strata-iqtypes-sm61.patch   # GSQ-RCO IQ types (below)
+git apply ../sm_61-Strata-Special-Kernels/sm61/patches/strata-sm61-turbo-opt.patch # optional: sm_61 DP4A Turbo optimizations
 ```
 
 **3. Build for sm_61 (pick ONE):**
