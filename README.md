@@ -193,6 +193,17 @@ An optional, feature-flagged 4th patch (`sm61/patches/strata-sm61-turbo-opt.patc
 - **`--spec 0..6` sweep:** Strata's native IQ pack enforces `--spec >= 2`. `--spec 5` and `--spec 6` sit in the optimal window (`108.0–108.5 tok/s` on 7K `--batch 2` decode), while `--spec 2/3` lose ~25–30 tok/s.
 - **Quick usage:** Apply `sm61/patches/strata-sm61-turbo-opt.patch` after the base patches and serve with `sm61/run/qwen4-35b-sm61-turbo.json` (enables all 13 verified `sm_61` Turbo flags incl. `STRATA_MMQ_SWPIPE=1`, `STRATA_GDN_PIPE=1`, `STRATA_QSA_INT8_DP4A=1`). Full technical details, PTXAS/SASS audit gates, and roadmap are in [`sm61/docs/OPTIMIZATION-ROADMAP.md`](sm61/docs/OPTIMIZATION-ROADMAP.md).
 
+**Measured here on Embedl Q4_K_XL (GTX 1080 Ti 11 GB, CUDA 12.8, `sm_61` `q4_lite` build, thinking off, `temp=0`, expert arena on, `--spec 8 --lookup-chain 2`):**
+
+| Prompt | Tokens (In→Out) | Prefill Baseline | **Prefill Turbo (Δ)** | Decode Baseline | **Decode Turbo (Δ)** |
+|---|---:|---:|---:|---:|---:|
+| 5.5K | 5,528 → 256 | 940.9 tok/s | **1,119.6 (+19.0%)** | 68.8 tok/s | **86.8 (+26.2%)** |
+| 22K | 22,048 → 128 | 955.9 tok/s | **1,152.9 (+20.6%)** | 72.3 tok/s | **90.1 (+24.5%)** |
+| 71.6K | 71,605 → 24 | 945.0 tok/s | **1,152.5 (+22.0%)** | 69.5 tok/s | **81.0 (+16.5%)** |
+| 400 token story (`temp=1.0`) | 65 → 400 | — | — | 58.1 tok/s | **73.2 (+26.1%)** |
+
+No CUDA errors and coherent output. The first run on the same box was bound by RAM/swap pressure (both arms 27–41 tok/s) until RAM was freed (8.7 GiB used, swap empty). The 71.6K decode row is only 24 tokens so it is the noisiest. Greedy text differs slightly between arms from different FP accumulation order.
+
 ### Native Hardware Roofline Reached (DDR4-3200 + 11 GiB GDDR5X)
 
 Single-request (`--batch 1`) Qwen4-35B-A3B IQ4_XS + MTP on a GTX 1080 Ti (11 GiB) + Ryzen 9 3900X (single-CCD `CPUAffinity=0-6`, 6 workers) + dual-channel DDR4-3200 has reached the native hardware bandwidth ceiling.
