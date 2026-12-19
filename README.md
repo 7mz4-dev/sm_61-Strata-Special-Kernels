@@ -407,6 +407,37 @@ split (cache 6,823 -> 5,122 slots). SSD spill is single-stage only, so a
 layer split cannot spill parked chats to disk. `--spec 8` still beat 4
 and 2 on decode.
 
+### Quadro P5000 16GB mobile workstation (issue #17)
+
+Reported in [issue #17](https://github.com/7mz4-dev/sm_61-Strata-Special-Kernels/issues/17)
+by sharzad-dm: Dell Precision 7720, i7-7700HQ, 64GB RAM, Quadro P5000 16GB
+(sm_61), CUDA 12.6.85, Strata 0.1.73 + the four PR patches, Qwen4-35B-A3B,
+greedy decoding, median of 6 rounds.
+
+| Test (P5000 16GB, IQ3_XXS) | prefill 4K (tok/s) | decode 256 (tok/s) |
+|---|---:|---:|
+| Control (0.1.77) | 371.80 | 46.45 |
+| Turbo patch + env switches | **452.45** (+21.7%) | **70.55** (+51.8%) |
+
+Greedy output was bit-exact between arms. Everyday decode ran around
+70 tok/s, peaks 108 tok/s.
+
+Follow-ups from the same reporter:
+
+- Wider drafting window did not help on the mobile card: `--spec 3`
+  decode 55.8 tok/s vs `--spec 8 --spec-min-p 0.05` + lookup-chain/adapt
+  flags 55.6 tok/s (noise floor about +/-3%). Stayed on `--spec 3`.
+- Switching to UD-IQ4_XS: prefill 453.3 -> 551.3 (+21.6%), decode
+  55.8 -> 58.7 (+5.1%), expert cache hit 98.0-99.4%, everyday peaks
+  around 120 tok/s. IQ4_XS became their daily driver.
+- Spec 5/6 on IQ4_XS: baseline `--spec 3 --spec-min-p 0.5` 554.0 / 61.2,
+  `--spec 5 --spec-min-p 0.1` 552.0 / 63.1 (+3.1%, inside noise),
+  `--spec 6` 551.9 / 61.2 (flat). Stayed on `--spec 3`.
+
+Their takeaway: desktop Pascal with more SMs benefits from
+`--spec 8 --spec-min-p 0.05`, while mobile Pascal (2048 cores, mobile TDP)
+should stay at `--spec 3`.
+
 ## What's inside
 
 | Path | What it is |
