@@ -44,9 +44,14 @@ cmake --build build-q4lite-sm61 -j
   - `qsa_select_long_parity`: **172/172 PASS**
   - **0 register spills**, **0 CUDA errors**
 - **5-prompt benchmark on `v0.2.35` (pre- vs. post-`e5ea7c841` Turbo V2 port):**
-  - `SumPf`: **`114.58s` → `105.06s`**
-  - `Total`: **`122.83s` → `112.60s`**
+  - `SumPf`: **`114.58s` → `105.06s`** (**-9.52s / -8.3%**)
+  - `Total`: **`122.83s` → `112.60s`** (**-10.23s / -8.3%**)
   - P5 91k needle check: **`2/2` exact match**
+- **Peak single-stream ceiling measured on the same GTX 1080 Ti 11 GB (Wave 5C + NVML `+1000 MHz` mem OC / single-CCD / `--spec 10`, Qwen4-35B-A3B):**
+  - `P3 (7K)`: **159.37 tok/s** decode (`s35_5p_results.json`) · **150.69–151.3 tok/s** (`--spec 10`, `champA` / `s4_6`) · **1,245–1,253 tok/s** prefill
+  - `P4 (28K)`: **1,259.16 tok/s** prefill · **98.3–100.9 tok/s** decode
+  - `P5 (91K needle)`: **1,238.38 tok/s** prefill (**73.88s** TTFT vs. 122.35s stock = **-48.5s**) · **95.32 tok/s** decode
+  - Turbo V2 stacks **+6.4% to +14.6% prefill** and **+8.6% to +15.4% decode** on top of this Wave 5C baseline.
 
 ## License
 MIT-licensed (matching `sm_61-Strata-Special-Kernels`, see #23).
