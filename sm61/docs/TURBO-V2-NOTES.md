@@ -49,3 +49,9 @@ Incremental CUDA `sm_61` (GTX 1080 Ti / GP102, 11 GiB VRAM) and Zen 2 AVX2 optim
 - `STRATA_QFUSE=0` (slower per window once `STRATA_ADAPT_OVERLAP=1` is removed: `24.56` vs `23.76 ms/win` at 48k)
 - `--pool-workers 8` / `10` (thread thrashing vs `--pool-workers 6`)
 - `STRATA_ATTN_V3=1` and `STRATA_VERIFY_QDEDUP=1` (net regression)
+
+### Peak Tuned Single-Stream Reference (Wave 5C + NVML +1000 MHz Mem OC / Single-CCD / --spec 10, Qwen4-35B-A3B)
+- P3 (7K): **159.37 tok/s** decode (s35_5p_results.json) · **150.69–151.3 tok/s** (--spec 10, champA / s4_6) · **1,245–1,253 tok/s** prefill
+- P4 (28K): **1,259.16 tok/s** prefill · **98.3–100.9 tok/s** decode
+- P5 (91K needle): **1,238.38 tok/s** prefill (**73.88s** TTFT vs. 122.35s stock = **-48.5s**) · **95.32 tok/s** decode
+- Turbo V2 (1a849d46..c1962ba) stacks **+6.4% to +14.6% prefill** and **+8.6% to +15.4% decode** on top of this Wave 5C baseline.
