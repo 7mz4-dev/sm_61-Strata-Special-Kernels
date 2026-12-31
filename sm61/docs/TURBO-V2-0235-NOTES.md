@@ -53,5 +53,9 @@ cmake --build build-q4lite-sm61 -j
   - `P5 (91K needle)`: **1,238.38 tok/s** prefill (**73.88s** TTFT vs. 122.35s stock = **-48.5s**) · **95.32 tok/s** decode
   - Turbo V2 stacks **+6.4% to +14.6% prefill** and **+8.6% to +15.4% decode** on top of this Wave 5C baseline.
 
+## Multi-GPU & Env Switch Notes
+- **`STRATA_SM61_TURBO=1` with `STRATA_SM61_PERF=0`:** `STRATA_SM61_TURBO=1` is now applied independently of `STRATA_SM61_PERF=0`.
+- **Multi-GPU split opt-in (`STRATA_I8_SM61_FLOOR=1`):** Opt-in P100 size-threshold rule in `native_expert_i8_floor_gated()` for multi-GPU splits (default off on single-card `sm_61`).
+
 ## License
 MIT-licensed (matching `sm_61-Strata-Special-Kernels`, see #23).
