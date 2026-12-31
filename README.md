@@ -438,6 +438,15 @@ Their takeaway: desktop Pascal with more SMs benefits from
 `--spec 8 --spec-min-p 0.05`, while mobile Pascal (2048 cores, mobile TDP)
 should stay at `--spec 3`.
 
+### GTX 1080 Ti in Proxmox Debian VM (issue #26)
+
+Reported in [issue #26](https://github.com/7mz4-dev/sm_61-Strata-Special-Kernels/issues/26)
+by Exalovic: i5-14600K, 64GB DDR5 4200, watercooled GTX 1080 Ti passed
+through from Proxmox to a Debian VM, Omko IQ4_XS with the uncensored
+config, 16 slots, turbo patch and clock adjustments. Reported peaks of
+150-170 tok/s decode with around 80 tok/s average, and 900-1000 tok/s
+prefill.
+
 ## What's inside
 
 | Path | What it is |
