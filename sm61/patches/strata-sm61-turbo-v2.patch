@@ -1,5 +1,5 @@
 diff --git a/engine/include/strata/kernels/qsa_select.hpp b/engine/include/strata/kernels/qsa_select.hpp
-index 5c27d4e26af..4a9f30ffd1b 100644
+index 5c27d4e..4a9f30f 100644
 --- a/engine/include/strata/kernels/qsa_select.hpp
 +++ b/engine/include/strata/kernels/qsa_select.hpp
 @@ -330,6 +330,16 @@ bool qsa_block_scores_rows(const float* pooled, const float* dead, const float*
@@ -20,7 +20,7 @@ index 5c27d4e26af..4a9f30ffd1b 100644
                           int64_t max_blocks, const QsaShapes& s, float* scores, void* stream, int64_t active_blocks);
  
 diff --git a/engine/include/strata/prefill/gemm.hpp b/engine/include/strata/prefill/gemm.hpp
-index 69963ccf3fd..7673d9775ce 100644
+index 69963cc..7673d97 100644
 --- a/engine/include/strata/prefill/gemm.hpp
 +++ b/engine/include/strata/prefill/gemm.hpp
 @@ -264,6 +264,17 @@ void gemm_set_f16_range(bool on);
@@ -41,7 +41,7 @@ index 69963ccf3fd..7673d9775ce 100644
  class Gemm {
  public:
      Gemm() = default;
-@@ -323,6 +334,10 @@ class Gemm {
+@@ -323,6 +334,10 @@ public:
      /// after every rebind (the "scratch free" events are re-armed on the compute stream).  CUDA only.
      bool set_dequant_side(uint16_t* scratch2, std::string& err);
  
@@ -52,7 +52,7 @@ index 69963ccf3fd..7673d9775ce 100644
      uint16_t* scratch() const { return scratch_; }
      int64_t scratch_elems() const { return scratch_elems_; }
      void* stream() const { return stream_; }
-@@ -336,6 +351,8 @@ class Gemm {
+@@ -336,6 +351,8 @@ private:
                    float beta, bool from_native);
      uint16_t* scratch_ = nullptr;
      int64_t scratch_elems_ = 0;
@@ -62,7 +62,7 @@ index 69963ccf3fd..7673d9775ce 100644
      bool external_ = false;
      // STRATA_DEQUANT_SIDE (set_dequant_side): the second scratch, the side stream and, per scratch, "the dequant
 diff --git a/engine/src/core/conversation_snapshot.cpp b/engine/src/core/conversation_snapshot.cpp
-index 090623a3ccc..76838b185a1 100644
+index 090623a..76838b1 100644
 --- a/engine/src/core/conversation_snapshot.cpp
 +++ b/engine/src/core/conversation_snapshot.cpp
 @@ -1,5 +1,6 @@
@@ -81,7 +81,7 @@ index 090623a3ccc..76838b185a1 100644
                  return transfer(target ? static_cast<uint8_t*>(target) + at : nullptr, p, n, error);
              }) || !refresh_residency(*layer.state, g, incoming_tokens, error)) return false;
 diff --git a/engine/src/core/conversation_state.cpp b/engine/src/core/conversation_state.cpp
-index 3714f2141f9..5dc13a13cfd 100644
+index 3714f21..5dc13a1 100644
 --- a/engine/src/core/conversation_state.cpp
 +++ b/engine/src/core/conversation_state.cpp
 @@ -1,4 +1,5 @@
@@ -107,7 +107,7 @@ index 3714f2141f9..5dc13a13cfd 100644
              const size_t row = ids.size() / strata::kernels::qsa_real_shapes().idx_block;
              if (!acopy(b.idx_pooled + row * g.idx_key_dim, a.idx_dead, zf.dead)) return false;
 diff --git a/engine/src/core/layer.cpp b/engine/src/core/layer.cpp
-index d24de70b81b..64049fc047d 100644
+index d24de70..64049fc 100644
 --- a/engine/src/core/layer.cpp
 +++ b/engine/src/core/layer.cpp
 @@ -1016,6 +1016,7 @@ void qsa_state_zero(const QsaState& st, const ModelGeometry& g, void* stream) {
@@ -119,24 +119,93 @@ index d24de70b81b..64049fc047d 100644
  
  strata::kernels::QsaAttnPools qsa_attn_pools(const QsaState& st) {
 diff --git a/engine/src/core/nv_defaults.cpp b/engine/src/core/nv_defaults.cpp
-index e05690e958a..64ea4311cca 100644
+index 053cbfe..7761075 100644
 --- a/engine/src/core/nv_defaults.cpp
 +++ b/engine/src/core/nv_defaults.cpp
-@@ -198,7 +198,6 @@ std::vector<std::pair<std::string, std::string>> nv_default_env(int major, int m
-             {"STRATA_ATTN_DAILY", "1"},
-             {"STRATA_Q80_ROWS1", "1"},
-             {"STRATA_EXP_MODE", "8"},
--            {"STRATA_ADAPT_OVERLAP", "1"},
-             {"STRATA_TSUM", "1"},
-             {"STRATA_SMALL_UNR", "3"},
-             {"STRATA_GR_NORM_FAST", "1"},
-@@ -213,7 +212,23 @@ std::vector<std::pair<std::string, std::string>> nv_default_env(int major, int m
-             {"STRATA_SCORES_THREAD", "1"},
-             {"STRATA_TOPK_SAMPLE", "1"},
-             {"STRATA_SELECT_LONG", "1"},
-+            {"STRATA_GDN_PIPE", "1"},
-+            {"STRATA_SKIP_DEAD_PCIE_WAIT", "1"},
+@@ -175,45 +175,61 @@ std::vector<std::pair<std::string, std::string>> nv_default_env(int major, int m
          };
+     } else if (mj == 6 && mn == 1) {
+         // Pascal GTX 1080 Ti (sm_61): bit-exact decode fusion table. STRATA_Q8_SM60 / STRATA_MTP_Q8_SM60 stay out (OOM/regression on 11 GiB).
+-        if (off("STRATA_SM61_PERF") || defaults026) return t;
+-        t = {
+-            {"STRATA_CPU_DECODE_ONCE", "1"},
+-            {"STRATA_ADAPT_NOWAIT", "1"},
+-            {"STRATA_ADAPT_LAG", "2"},
+-            {"STRATA_SIDE_MIXER", "2"},
+-            {"STRATA_FUSE_WAIT", "2"},
+-            {"STRATA_B6_MMVQ_ROWS", "1"},
+-            {"STRATA_FUSE_DECODE", "1"},
+-            {"STRATA_GR_UP75", "1"},
+-            {"STRATA_ROW_PF", "4096"},           // bit-exact row prefetch, cold-expert CPU decode (+14.2 tok/s cold, Sweep 7)
+-            {"STRATA_SPEC_COST", "1"},
+-            {"STRATA_HC_UPMIX", "1"},
+-            {"STRATA_DEQUANT_SIDE", "1"},
+-            {"STRATA_QFUSE", "1"},
+-            {"STRATA_LFUSE", "1"},
+-            {"STRATA_PLE_COMPACT", "1"},
+-            {"STRATA_PLE_COPY_STREAM", "1"},
+-            {"STRATA_GU_SWIGLU", "1"},
+-            {"STRATA_QSA_ROWS", "1"},
+-            {"STRATA_ATTN_DAILY", "1"},
+-            {"STRATA_Q80_ROWS1", "1"},
+-            {"STRATA_EXP_MODE", "8"},
+-            {"STRATA_ADAPT_OVERLAP", "1"},
+-            {"STRATA_TSUM", "1"},
+-            {"STRATA_SMALL_UNR", "3"},
+-            {"STRATA_GR_NORM_FAST", "1"},
+-            {"STRATA_GDN_SPLIT", "1"},
+-            {"STRATA_SH_STREAM", "1"},
+-            {"STRATA_NO_MMVQ_ROWS2", "1"},
+-            {"STRATA_CPU_IQ_ALL_EXACT1", "1"},
+-            {"STRATA_GR_Q8_DOWN_MODE", "2"},
+-            {"STRATA_GR_Q8_UP_COLS", "16"},
+-            {"STRATA_GR_Q8_UP_MODE", "2"},
+-            {"STRATA_SCORES_HALVE", "1"},
+-            {"STRATA_SCORES_THREAD", "1"},
+-            {"STRATA_TOPK_SAMPLE", "1"},
+-            {"STRATA_SELECT_LONG", "1"},
+-        };
++        if (!off("STRATA_SM61_PERF") && !defaults026) {
++            t = {
++                {"STRATA_CPU_DECODE_ONCE", "1"},
++                {"STRATA_ADAPT_NOWAIT", "1"},
++                {"STRATA_ADAPT_LAG", "2"},
++                {"STRATA_SIDE_MIXER", "2"},
++                {"STRATA_FUSE_WAIT", "2"},
++                {"STRATA_B6_MMVQ_ROWS", "1"},
++                {"STRATA_FUSE_DECODE", "1"},
++                {"STRATA_GR_UP75", "1"},
++                {"STRATA_ROW_PF", "4096"},           // bit-exact row prefetch, cold-expert CPU decode (+14.2 tok/s cold, Sweep 7)
++                {"STRATA_SPEC_COST", "1"},
++                {"STRATA_HC_UPMIX", "1"},
++                {"STRATA_DEQUANT_SIDE", "1"},
++                {"STRATA_QFUSE", "1"},
++                {"STRATA_LFUSE", "1"},
++                {"STRATA_PLE_COMPACT", "1"},
++                {"STRATA_PLE_COPY_STREAM", "1"},
++                {"STRATA_GU_SWIGLU", "1"},
++                {"STRATA_QSA_ROWS", "1"},
++                {"STRATA_ATTN_DAILY", "1"},
++                {"STRATA_Q80_ROWS1", "1"},
++                {"STRATA_EXP_MODE", "8"},
++                {"STRATA_TSUM", "1"},
++                {"STRATA_SMALL_UNR", "3"},
++                {"STRATA_GR_NORM_FAST", "1"},
++                {"STRATA_GDN_SPLIT", "1"},
++                {"STRATA_SH_STREAM", "1"},
++                {"STRATA_NO_MMVQ_ROWS2", "1"},
++                {"STRATA_CPU_IQ_ALL_EXACT1", "1"},
++                {"STRATA_GR_Q8_DOWN_MODE", "2"},
++                {"STRATA_GR_Q8_UP_COLS", "16"},
++                {"STRATA_GR_Q8_UP_MODE", "2"},
++                {"STRATA_SCORES_HALVE", "1"},
++                {"STRATA_SCORES_THREAD", "1"},
++                {"STRATA_TOPK_SAMPLE", "1"},
++                {"STRATA_SELECT_LONG", "1"},
++                {"STRATA_GDN_PIPE", "1"},
++                {"STRATA_SKIP_DEAD_PCIE_WAIT", "1"},
++            };
++        }
 +        // Master switch: the proven sm_61 turbo set. Explicit env vars still win (the apply loop skips set variables).
 +        if (const char* tv = std::getenv("STRATA_SM61_TURBO"); tv != nullptr && tv[0] == '1' && tv[1] == '\0') {
 +            static const char* const turbo[][2] = {
@@ -155,7 +224,7 @@ index e05690e958a..64ea4311cca 100644
          // GB10 (NVIDIA DGX Spark, 48 SMs, unified memory): only what was measured on that part goes in.  New in 0.2.7.1, so
          // STRATA_DEFAULTS=026 (the master switch of everything since 0.2.6) leaves the table out, like STRATA_SM121_PERF=0.
 diff --git a/engine/src/core/nv_defaults_test.cpp b/engine/src/core/nv_defaults_test.cpp
-index 53d1888c84b..c8c1453a780 100644
+index 53d1888..c8c1453 100644
 --- a/engine/src/core/nv_defaults_test.cpp
 +++ b/engine/src/core/nv_defaults_test.cpp
 @@ -158,6 +158,25 @@ int main() {
@@ -185,7 +254,7 @@ index 53d1888c84b..c8c1453a780 100644
      // kVerifyMaxT rows and has no batched commit; the 8-row build's default lookup window is 12.  The pair ended the V100 engine on the first
      // request ("gdn_step_norm_multi: invalid arguments").  For every raw compute capability, card size, STRATA_DEFAULTS and build width,
 diff --git a/engine/src/core/session.cpp b/engine/src/core/session.cpp
-index eb91c380d1e..f8ed78de660 100644
+index eb91c38..f8ed78d 100644
 --- a/engine/src/core/session.cpp
 +++ b/engine/src/core/session.cpp
 @@ -5,6 +5,7 @@
@@ -214,7 +283,7 @@ index eb91c380d1e..f8ed78de660 100644
  
  #if defined(STRATA_GPU_METAL)
 diff --git a/engine/src/kernels/cpu/iq_avx2_rows.inl b/engine/src/kernels/cpu/iq_avx2_rows.inl
-index 6c27cab6ed9..219840939df 100644
+index 1d2e189..c1578ff 100644
 --- a/engine/src/kernels/cpu/iq_avx2_rows.inl
 +++ b/engine/src/kernels/cpu/iq_avx2_rows.inl
 @@ -602,6 +602,69 @@ void dot_rows_once(const uint8_t* w, size_t row_bytes, int n, const void* const*
@@ -303,7 +372,7 @@ index 6c27cab6ed9..219840939df 100644
  }
  
 diff --git a/engine/src/kernels/cuda/fused_gr_sm60.cuh b/engine/src/kernels/cuda/fused_gr_sm60.cuh
-index d92e3a6d14c..4075f5edffe 100644
+index d92e3a6..4075f5e 100644
 --- a/engine/src/kernels/cuda/fused_gr_sm60.cuh
 +++ b/engine/src/kernels/cuda/fused_gr_sm60.cuh
 @@ -111,7 +111,7 @@ __global__ void __launch_bounds__(THREADS, STRATA_GR_DOWN_MIN_BLKS(T)) gr_down_q
@@ -343,10 +412,20 @@ index d92e3a6d14c..4075f5edffe 100644
                      } else {
                          gr_down_q8_sm61_dp4a_kernel<T, 4><<<dim3(LR / (WARPS * 4) + 1, Q8_NKC), THREADS, 0, st>>>(m, part, ssg);
 diff --git a/engine/src/kernels/cuda/iq_kernels.cu b/engine/src/kernels/cuda/iq_kernels.cu
-index eae0ad1a581..388c1a528d2 100644
+index 78a4de2..3dde582 100644
 --- a/engine/src/kernels/cuda/iq_kernels.cu
 +++ b/engine/src/kernels/cuda/iq_kernels.cu
-@@ -7102,7 +7102,7 @@ void native_expert_i8(const NativeExpertLayout& L, const unsigned long long* grp
+@@ -6937,7 +6937,8 @@ bool native_expert_i8_floor_gated() noexcept {
+     if (cudaGetDevice(&dev) != cudaSuccess) return false;
+     cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev);
+     cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev);
+-    return major == 6 && minor == 0;
++    static const bool sm61 = [] { const char* v = std::getenv("STRATA_I8_SM61_FLOOR"); return v != nullptr && v[0] == '1'; }();
++    return major == 6 && (minor == 0 || (minor == 1 && sm61));
+ #else
+     return false;
+ #endif
+@@ -7081,7 +7082,7 @@ void native_expert_i8(const NativeExpertLayout& L, const unsigned long long* grp
          tm = stock_tile;
      }
      if (L.d_type == 12 && i8_q4k_down_enabled()) {
@@ -356,7 +435,7 @@ index eae0ad1a581..388c1a528d2 100644
          if (!said_q4k.exchange(true))
              std::fprintf(stderr, "native_expert_i8: sm_61 Q4_K down active (STRATA_I8_Q4K_DOWN=1, TM=%d, smem=%zu B)\n",
 diff --git a/engine/src/kernels/cuda/kq_dense_sm60.cuh b/engine/src/kernels/cuda/kq_dense_sm60.cuh
-index 7d252e78578..d0eec5f1fa3 100644
+index 7d252e7..d0eec5f 100644
 --- a/engine/src/kernels/cuda/kq_dense_sm60.cuh
 +++ b/engine/src/kernels/cuda/kq_dense_sm60.cuh
 @@ -655,7 +655,7 @@ inline std::size_t smem_bytes_b32_dp4a(int ncols, int tile_b32, bool need_sum =
@@ -411,7 +490,7 @@ index 7d252e78578..d0eec5f1fa3 100644
      const std::size_t smem = smem_bytes_b32(NCOLS, tb, FMT == 2);
      if (smem > 48 * 1024) return false;
 diff --git a/engine/src/kernels/cuda/kq_expert_sm60.cuh b/engine/src/kernels/cuda/kq_expert_sm60.cuh
-index 8803d70171a..a2217880630 100644
+index 8803d70..a221788 100644
 --- a/engine/src/kernels/cuda/kq_expert_sm60.cuh
 +++ b/engine/src/kernels/cuda/kq_expert_sm60.cuh
 @@ -12,6 +12,7 @@
@@ -580,7 +659,7 @@ index 8803d70171a..a2217880630 100644
                  switch (cn) {
                      case 1: run_eval(std::integral_constant<int, 1>{}); break;
 diff --git a/engine/src/kernels/cuda/qsa_decode_attn.cu b/engine/src/kernels/cuda/qsa_decode_attn.cu
-index 07116248f21..b4f5c428ede 100644
+index 0711624..b4f5c42 100644
 --- a/engine/src/kernels/cuda/qsa_decode_attn.cu
 +++ b/engine/src/kernels/cuda/qsa_decode_attn.cu
 @@ -758,6 +758,166 @@ __global__ void __launch_bounds__(THREADS) attn_chunk_rows_pre75_kernel(
@@ -815,7 +894,7 @@ index 07116248f21..b4f5c428ede 100644
          STRATA_ATTN_CHUNK(1)<<<grid, THREADS, 0, st>>>(q, pools, ids, step, (int) s.n_head_kv, (int) s.page_size,
                                                          scale, part_acc, part_m, part_l, n_chunks, 0, 0);
 diff --git a/engine/src/kernels/cuda/qsa_pattn.cu b/engine/src/kernels/cuda/qsa_pattn.cu
-index 5f14d1f931d..2e2ced8332e 100644
+index 5f14d1f..2e2ced8 100644
 --- a/engine/src/kernels/cuda/qsa_pattn.cu
 +++ b/engine/src/kernels/cuda/qsa_pattn.cu
 @@ -60,6 +60,7 @@ static_assert(HD == strata::core::kCompiledGeometry.head_dim &&
@@ -1002,7 +1081,7 @@ index 5f14d1f931d..2e2ced8332e 100644
              codes = __ldg(reinterpret_cast<const uint32_t*>(p.v_q + rr * HD + d0));
              sc = __half2float(__ushort_as_half(__ldg(p.v_scale + rr * NSC + g)));
 diff --git a/engine/src/kernels/cuda/qsa_select.cu b/engine/src/kernels/cuda/qsa_select.cu
-index 837ca974643..9ef78e75c47 100644
+index 837ca97..9ef78e7 100644
 --- a/engine/src/kernels/cuda/qsa_select.cu
 +++ b/engine/src/kernels/cuda/qsa_select.cu
 @@ -13,11 +13,13 @@
@@ -1284,7 +1363,7 @@ index 837ca974643..9ef78e75c47 100644
              // Fallback to FP32 simt2 if scratch alloc fails or grid.y exceeds limit
              const dim3 grid2((unsigned) ((reach + 127) / 128), (unsigned) ((nq + 31) / 32));
 diff --git a/engine/src/prefill/gemm.cu b/engine/src/prefill/gemm.cu
-index 930f0fbf0a2..915a98f3e1d 100644
+index 930f0fb..915a98f 100644
 --- a/engine/src/prefill/gemm.cu
 +++ b/engine/src/prefill/gemm.cu
 @@ -1112,6 +1112,7 @@ void gemm_set_dense_f32(int mode) { g_dense_f32 = mode; }
@@ -1344,7 +1423,7 @@ index 930f0fbf0a2..915a98f3e1d 100644
      if (side_scratch_) (void) cudaEventRecord((cudaEvent_t) side_free_[0], (cudaStream_t) stream_);
      static std::atomic<bool> said_hc{false};
 diff --git a/engine/src/prefill/kernels.cu b/engine/src/prefill/kernels.cu
-index 238a84615ac..ff70983a35c 100644
+index 238a846..ff70983 100644
 --- a/engine/src/prefill/kernels.cu
 +++ b/engine/src/prefill/kernels.cu
 @@ -173,7 +173,7 @@ __global__ void gr_mix_r_kernel(const float* __restrict__ R, const float* __rest
@@ -1370,7 +1449,7 @@ index 238a84615ac..ff70983a35c 100644
          const uint16_t h0 = act16(s0.x), h1 = act16(s0.y), h2 = act16(s0.z), h3 = act16(s0.w);
          const uint16_t h4 = act16(s1.x), h5 = act16(s1.y), h6 = act16(s1.z), h7 = act16(s1.w);
 diff --git a/engine/src/prefill/mmq_dense_sm61.cuh b/engine/src/prefill/mmq_dense_sm61.cuh
-index d1ff74d5cf7..e1e6b19815b 100644
+index d1ff74d..e1e6b19 100644
 --- a/engine/src/prefill/mmq_dense_sm61.cuh
 +++ b/engine/src/prefill/mmq_dense_sm61.cuh
 @@ -57,6 +57,56 @@ __device__ __forceinline__ uint32_t load_u32_a2(const uint8_t* p) {
@@ -2310,7 +2389,7 @@ index d1ff74d5cf7..e1e6b19815b 100644
      return true;
  }
 diff --git a/engine/src/prefill/prefill.cpp b/engine/src/prefill/prefill.cpp
-index 723bd713d79..f2a973e6ae8 100644
+index 723bd71..f2a973e 100644
 --- a/engine/src/prefill/prefill.cpp
 +++ b/engine/src/prefill/prefill.cpp
 @@ -3150,6 +3150,7 @@ bool Prefill::draft_kv(core::MtpDrafter& mtp, const float* R_rows, const int32_t

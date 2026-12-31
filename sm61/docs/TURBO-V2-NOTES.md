@@ -55,3 +55,7 @@ Incremental CUDA `sm_61` (GTX 1080 Ti / GP102, 11 GiB VRAM) and Zen 2 AVX2 optim
 - P4 (28K): **1,259.16 tok/s** prefill · **98.3–100.9 tok/s** decode
 - P5 (91K needle): **1,238.38 tok/s** prefill (**73.88s** TTFT vs. 122.35s stock = **-48.5s**) · **95.32 tok/s** decode
 - Turbo V2 (1a849d46..c1962ba) stacks **+6.4% to +14.6% prefill** and **+8.6% to +15.4% decode** on top of this Wave 5C baseline.
+
+### Multi-GPU & Env Switch Notes
+- **`STRATA_SM61_TURBO=1` with `STRATA_SM61_PERF=0`:** `STRATA_SM61_TURBO=1` is now applied independently of `STRATA_SM61_PERF=0`, so users who disable the default `sm_61` base table can still enable the Turbo V2 switch set via the master switch.
+- **Multi-GPU split opt-in (`STRATA_I8_SM61_FLOOR=1`):** On single-card GTX 1080 Ti setups, `STRATA_I8_Q4K_DOWN=1` wins across both short and long prompts (default unchanged). On multi-GPU splits (e.g., 1080 Ti + 1070), setting `STRATA_I8_SM61_FLOOR=1` enables the P100 size-threshold rule in `native_expert_i8_floor_gated()` (INT8 for small chunks, FP16 for large prefill chunks) to retain short-turn gains without long-prompt regressions.
